@@ -1,0 +1,4474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#05080b" />
+  <title>Project KINEMATICA — WebGPU Biomechanical Evolution Lab</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      overscroll-behavior: none;
+      background: #05080b;
+      color: #e3eef1;
+      -webkit-tap-highlight-color: transparent;
+      -webkit-text-size-adjust: 100%;
+    }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module">
+// =============================================================================
+// SECTION 1: WGSL COMPUTE CORE & CREATURE BLUEPRINTS
+// =============================================================================
+const WGSLCore = (() => {
+// =============================================================================
+// Project KINEMATICA — File 1: WGSL Compute Core
+// Pure browser ES module, zero dependencies. Safe to inline into index.html.
+//
+// Exports (see _staging/CONTRACT.md):
+//   SIM_CONSTANTS, WGSL_RESET_SHADER, WGSL_STEP_SHADER,
+//   createDefaultQuadrupedBlueprint, createRunwayTerrain,
+//   packSimParams, packBodyBlueprints, packJointBlueprints, packTerrainSegments
+//
+// Brain weight layout per creature (912 f32, base = cid * 912):
+//   W1[h * 32 + i]  (h in 0..20, i in 0..32)   offset 0
+//   B1[h]                                       offset 640
+//   W2[o * 20 + h]  (o in 0..12, h in 0..20)   offset 660
+//   B2[o]                                       offset 900
+// =============================================================================
+
+const SIM_CONSTANTS = Object.freeze({
+  POP_SIZE: 1024,
+  MAX_BODIES: 16,
+  MAX_JOINTS: 12,
+  WORKGROUP_SIZE: 64,
+  MLP_IN: 32,
+  MLP_HIDDEN: 20,
+  MLP_OUT: 12,
+  W1_OFFSET: 0,
+  B1_OFFSET: 640,
+  W2_OFFSET: 660,
+  B2_OFFSET: 900,
+  WEIGHTS_PER_CREATURE: 912,
+  FIXED_DT: 1 / 60,
+  SUBSTEPS: 6,
+  GRAVITY: -9.81,
+  GOAL_DISTANCE: 20.0,
+  SIM_PARAMS_BYTES: 64,
+  BODY_BLUEPRINT_BYTES: 48,
+  JOINT_BLUEPRINT_BYTES: 48,
+  TERRAIN_SEGMENT_BYTES: 32,
+  BODY_STATE_BYTES: 48,
+  JOINT_TELEMETRY_BYTES: 16,
+  FITNESS_STATE_BYTES: 16,
+  NO_FOOT_SLOT: 0xffffffff,
+});
+
+// -----------------------------------------------------------------------------
+// Shared WGSL struct declarations (byte layouts locked by CONTRACT.md)
+// -----------------------------------------------------------------------------
+const WGSL_COMMON = /* wgsl */ `
+const MAX_BODIES: u32 = 16u;
+const MAX_JOINTS: u32 = 12u;
+const MLP_IN: u32 = 32u;
+const MLP_HIDDEN: u32 = 20u;
+const MLP_OUT: u32 = 12u;
+const W1_OFFSET: u32 = 0u;
+const B1_OFFSET: u32 = 640u;
+const W2_OFFSET: u32 = 660u;
+const B2_OFFSET: u32 = 900u;
+const WEIGHTS_PER_CREATURE: u32 = 912u;
+
+struct SimParams {
+  num_bodies: u32,
+  num_joints: u32,
+  num_terrain_segs: u32,
+  substeps: u32,
+  dt: f32,
+  gravity: f32,
+  generation: u32,
+  step_index: u32,
+  pop_size: u32,
+  spawn_tilt_jitter: f32,
+  friction_scale: f32,
+  seed: u32,
+  steps_per_gen: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
+};
+
+struct BodyBlueprint {
+  half_extents: vec2<f32>,
+  inv_mass: f32,
+  inv_inertia: f32,
+  friction: f32,
+  z_layer: f32,
+  init_pos: vec2<f32>,
+  init_angle: f32,
+  foot_slot: u32,
+  _pad: vec2<f32>,
+};
+
+struct JointBlueprint {
+  body_a: u32,
+  body_b: u32,
+  local_anchor_a: vec2<f32>,
+  local_anchor_b: vec2<f32>,
+  min_angle: f32,
+  max_angle: f32,
+  max_torque: f32,
+  compliance: f32,
+  max_speed: f32,
+  rest_angle: f32,
+};
+
+struct TerrainSegment {
+  p0: vec2<f32>,
+  p1: vec2<f32>,
+  normal: vec2<f32>,
+  friction: f32,
+  _pad: f32,
+};
+
+struct BodyState {
+  pos: vec2<f32>,
+  prev_pos: vec2<f32>,
+  vel: vec2<f32>,
+  angle: f32,
+  prev_angle: f32,
+  ang_vel: f32,
+  ground_contact: f32,
+  _pad: vec2<f32>,
+};
+
+struct JointTelemetry {
+  target_vel: f32,
+  applied_torque_ratio: f32,
+  _pad: vec2<f32>,
+};
+
+struct FitnessState {
+  max_x: f32,
+  current_x: f32,
+  upright_accum: f32,
+  alive: u32,
+};
+
+fn rot2(a: f32, v: vec2<f32>) -> vec2<f32> {
+  let c = cos(a);
+  let s = sin(a);
+  return vec2<f32>(c * v.x - s * v.y, s * v.x + c * v.y);
+}
+`;
+
+// -----------------------------------------------------------------------------
+// RESET SHADER — bindings 0, 1, 5, 6, 7
+// -----------------------------------------------------------------------------
+const WGSL_RESET_SHADER = /* wgsl */ `
+${WGSL_COMMON}
+
+@group(0) @binding(0) var<uniform> params: SimParams;
+@group(0) @binding(1) var<storage, read> body_blueprints: array<BodyBlueprint>;
+@group(0) @binding(5) var<storage, read_write> body_states: array<BodyState>;
+@group(0) @binding(6) var<storage, read_write> joint_telemetry: array<JointTelemetry>;
+@group(0) @binding(7) var<storage, read_write> fitness_states: array<FitnessState>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let cid = gid.x;
+  if (cid >= params.pop_size) {
+    return;
+  }
+  let nb = min(params.num_bodies, MAX_BODIES);
+  let base_b = cid * MAX_BODIES;
+  let tilt = params.spawn_tilt_jitter;
+  let pivot = body_blueprints[0].init_pos;
+
+  // Rigid rotation of the whole skeleton about the torso centre keeps every
+  // hinge anchor coincident (zero joint error) for any tilt.
+  var min_y = 1.0e9;
+  for (var i = 0u; i < nb; i = i + 1u) {
+    let bb = body_blueprints[i];
+    let p = pivot + rot2(tilt, bb.init_pos - pivot);
+    let ang = bb.init_angle + tilt;
+    let axis = rot2(ang, vec2<f32>(bb.half_extents.x, 0.0));
+    let low = min(p.y - abs(axis.y), p.y + abs(axis.y)) - bb.half_extents.y;
+    min_y = min(min_y, low);
+  }
+  // Keep at least 1 cm of clearance above y = 0 after tilting.
+  var lift = 0.0;
+  if (nb > 0u && min_y < 0.01) {
+    lift = 0.01 - min_y;
+  }
+
+  for (var i = 0u; i < MAX_BODIES; i = i + 1u) {
+    var st: BodyState;
+    if (i < nb) {
+      let bb = body_blueprints[i];
+      let p = pivot + rot2(tilt, bb.init_pos - pivot) + vec2<f32>(0.0, lift);
+      let ang = bb.init_angle + tilt;
+      st.pos = p;
+      st.prev_pos = p;
+      st.angle = ang;
+      st.prev_angle = ang;
+    }
+    st.vel = vec2<f32>(0.0, 0.0);
+    st.ang_vel = 0.0;
+    st.ground_contact = 0.0;
+    st._pad = vec2<f32>(0.0, 0.0);
+    body_states[base_b + i] = st;
+  }
+
+  let base_j = cid * MAX_JOINTS;
+  for (var j = 0u; j < MAX_JOINTS; j = j + 1u) {
+    var jt: JointTelemetry;
+    jt.target_vel = 0.0;
+    jt.applied_torque_ratio = 0.0;
+    jt._pad = vec2<f32>(0.0, 0.0);
+    joint_telemetry[base_j + j] = jt;
+  }
+
+  var fs: FitnessState;
+  var torso_x = 0.0;
+  if (nb > 0u) {
+    torso_x = body_states[base_b].pos.x;
+  }
+  fs.max_x = torso_x;
+  fs.current_x = torso_x;
+  fs.upright_accum = 0.0;
+  fs.alive = 1u;
+  fitness_states[cid] = fs;
+}
+`;
+
+// -----------------------------------------------------------------------------
+// STEP SHADER — bindings 0..7. One thread = one creature, one dispatch = one
+// 60 Hz frame (MLP once, then SUBSTEPS x XPBD at 360 Hz).
+// Per-creature state lives in var<private> arrays (per-invocation, thread
+// private, register/scratch resident — same storage class semantics as
+// var<function> but reachable from helper functions without pointer plumbing).
+// -----------------------------------------------------------------------------
+const WGSL_STEP_SHADER = /* wgsl */ `
+${WGSL_COMMON}
+
+@group(0) @binding(0) var<uniform> params: SimParams;
+@group(0) @binding(1) var<storage, read> body_blueprints: array<BodyBlueprint>;
+@group(0) @binding(2) var<storage, read> joint_blueprints: array<JointBlueprint>;
+@group(0) @binding(3) var<storage, read> terrain_segments: array<TerrainSegment>;
+@group(0) @binding(4) var<storage, read> brain_weights: array<f32>;
+@group(0) @binding(5) var<storage, read_write> body_states: array<BodyState>;
+@group(0) @binding(6) var<storage, read_write> joint_telemetry: array<JointTelemetry>;
+@group(0) @binding(7) var<storage, read_write> fitness_states: array<FitnessState>;
+
+const GS_ITERS: u32 = 2u;
+const VEL_LIMIT: f32 = 50.0;
+const ANGVEL_LIMIT: f32 = 50.0;
+const SLAB_DEPTH: f32 = 1.0;
+const AIR_LIN_DAMP: f32 = 0.05;
+const AIR_ANG_DAMP: f32 = 0.2;
+const GROUND_ANG_DAMP: f32 = 2.0;
+const WORLD_MIN_Y: f32 = -10.0;
+const WORLD_MAX_ABS: f32 = 10000.0;
+
+// ---- thread-private creature state --------------------------------------
+var<private> s_pos: array<vec2<f32>, 16>;
+var<private> s_prev_pos: array<vec2<f32>, 16>;
+var<private> s_vel: array<vec2<f32>, 16>;
+var<private> s_ang: array<f32, 16>;
+var<private> s_prev_ang: array<f32, 16>;
+var<private> s_ang_vel: array<f32, 16>;
+var<private> s_contact: array<f32, 16>;
+var<private> s_frame_contact: array<f32, 16>;
+var<private> s_cnormal: array<vec2<f32>, 16>;
+
+// ---- thread-private blueprint cache -------------------------------------
+var<private> k_half: array<vec2<f32>, 16>;
+var<private> k_im: array<f32, 16>;
+var<private> k_ii: array<f32, 16>;
+var<private> k_fric: array<f32, 16>;
+
+var<private> q_a: array<u32, 12>;
+var<private> q_b: array<u32, 12>;
+var<private> q_la: array<vec2<f32>, 12>;
+var<private> q_lb: array<vec2<f32>, 12>;
+var<private> q_min: array<f32, 12>;
+var<private> q_max: array<f32, 12>;
+var<private> q_torque: array<f32, 12>;
+var<private> q_comp: array<f32, 12>;
+
+// ---- solver accumulators ------------------------------------------------
+var<private> target_vel: array<f32, 12>;
+var<private> hinge_lambda: array<vec2<f32>, 12>;
+var<private> motor_lambda: array<f32, 12>;
+var<private> ratio_accum: array<f32, 12>;
+var<private> contact_ln: array<f32, 32>;
+var<private> contact_lt: array<f32, 32>;
+
+var<private> nn_in: array<f32, 32>;
+var<private> nn_hid: array<f32, 20>;
+
+fn cross2(a: vec2<f32>, b: vec2<f32>) -> f32 {
+  return a.x * b.y - a.y * b.x;
+}
+
+fn safe_tanh(x: f32) -> f32 {
+  return tanh(clamp(x, -12.0, 12.0));
+}
+
+fn non_finite(x: f32) -> bool {
+  // Bit test: exponent all ones => Inf or NaN (robust under fast-math).
+  return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u;
+}
+
+// Exact 2x2 XPBD point-to-point revolute constraint (with rotational terms).
+fn solve_hinge(j: u32, h: f32) {
+  let a = q_a[j];
+  let b = q_b[j];
+  let wa = k_im[a];
+  let wb = k_im[b];
+  let ia = k_ii[a];
+  let ib = k_ii[b];
+  let ra = rot2(s_ang[a], q_la[j]);
+  let rb = rot2(s_ang[b], q_lb[j]);
+  let cerr = (s_pos[b] + rb) - (s_pos[a] + ra);
+  let alpha = q_comp[j] / (h * h);
+  let wsum = wa + wb;
+  let kxx = wsum + ia * ra.y * ra.y + ib * rb.y * rb.y + alpha;
+  let kyy = wsum + ia * ra.x * ra.x + ib * rb.x * rb.x + alpha;
+  let kxy = -ia * ra.x * ra.y - ib * rb.x * rb.y;
+  let det = kxx * kyy - kxy * kxy;
+  if (det < 1.0e-12) {
+    return;
+  }
+  let rhs = -cerr - alpha * hinge_lambda[j];
+  let dl = vec2<f32>((kyy * rhs.x - kxy * rhs.y) / det, (kxx * rhs.y - kxy * rhs.x) / det);
+  hinge_lambda[j] = hinge_lambda[j] + dl;
+  s_pos[b] = s_pos[b] + dl * wb;
+  s_ang[b] = s_ang[b] + ib * cross2(rb, dl);
+  s_pos[a] = s_pos[a] - dl * wa;
+  s_ang[a] = s_ang[a] - ia * cross2(ra, dl);
+}
+
+// Velocity-tracking angular motor; accumulated lambda clamped to the torque
+// budget of this substep so repeated iterations never over-apply torque.
+fn solve_motor(j: u32, h: f32) {
+  let a = q_a[j];
+  let b = q_b[j];
+  let ia = k_ii[a];
+  let ib = k_ii[b];
+  let w = ia + ib;
+  let max_l = q_torque[j] * h * h;
+  if (w < 1.0e-9 || max_l <= 0.0) {
+    return;
+  }
+  let rel = s_ang[b] - s_ang[a];
+  let prev_rel = s_prev_ang[b] - s_prev_ang[a];
+  let goal = prev_rel + target_vel[j] * h;
+  let cerr = rel - goal;
+  let dl_raw = -cerr / w;
+  let l_new = clamp(motor_lambda[j] + dl_raw, -max_l, max_l);
+  let dl = l_new - motor_lambda[j];
+  motor_lambda[j] = l_new;
+  s_ang[b] = s_ang[b] + ib * dl;
+  s_ang[a] = s_ang[a] - ia * dl;
+}
+
+// Hard angular joint limits on rel = angle_b - angle_a.
+fn solve_limit(j: u32) {
+  let a = q_a[j];
+  let b = q_b[j];
+  let ia = k_ii[a];
+  let ib = k_ii[b];
+  let w = ia + ib;
+  if (w < 1.0e-9) {
+    return;
+  }
+  let rel = s_ang[b] - s_ang[a];
+  var cerr = 0.0;
+  if (rel < q_min[j]) {
+    cerr = rel - q_min[j];
+  } else if (rel > q_max[j]) {
+    cerr = rel - q_max[j];
+  } else {
+    return;
+  }
+  let dl = -cerr / w;
+  s_ang[b] = s_ang[b] + ib * dl;
+  s_ang[a] = s_ang[a] - ia * dl;
+}
+
+// One capsule-endpoint circle vs all terrain segments (one-sided slab),
+// normal projection + XPBD position-space Coulomb friction.
+fn solve_circle(i: u32, slot: u32, local_off: vec2<f32>, rad: f32, nseg: u32) {
+  let im = k_im[i];
+  let ii = k_ii[i];
+  if (im <= 0.0 && ii <= 0.0) {
+    return;
+  }
+  for (var s = 0u; s < nseg; s = s + 1u) {
+    let seg = terrain_segments[s];
+    let centre = s_pos[i] + rot2(s_ang[i], local_off);
+    let d = seg.p1 - seg.p0;
+    let len2 = dot(d, d);
+    if (len2 < 1.0e-12) {
+      continue;
+    }
+    let t = dot(centre - seg.p0, d) / len2;
+    if (t < 0.0 || t > 1.0) {
+      continue;
+    }
+    let n = seg.normal;
+    let sd = dot(centre - seg.p0, n);
+    if (sd >= rad || sd < -SLAB_DEPTH) {
+      continue;
+    }
+    // --- normal ---
+    let pen = rad - sd;
+    let r_n = (centre - n * rad) - s_pos[i];
+    let rn = cross2(r_n, n);
+    let wn = im + ii * rn * rn;
+    if (wn < 1.0e-9) {
+      continue;
+    }
+    let dln = pen / wn;
+    s_pos[i] = s_pos[i] + n * (dln * im);
+    s_ang[i] = s_ang[i] + ii * rn * dln;
+    contact_ln[slot] = contact_ln[slot] + dln;
+    s_contact[i] = 1.0;
+    s_cnormal[i] = n;
+
+    // --- friction (static/kinetic via accumulated-lambda cone clamp) ---
+    let mu = sqrt(max(k_fric[i] * seg.friction, 0.0)) * params.friction_scale;
+    let tng = vec2<f32>(n.y, -n.x);
+    let cp_now = s_pos[i] + rot2(s_ang[i], local_off) - n * rad;
+    let cp_prev = s_prev_pos[i] + rot2(s_prev_ang[i], local_off) - n * rad;
+    let slip = dot(cp_now - cp_prev, tng);
+    let r_t = cp_now - s_pos[i];
+    let rt = cross2(r_t, tng);
+    let wt = im + ii * rt * rt;
+    if (wt < 1.0e-9) {
+      continue;
+    }
+    let max_t = mu * contact_ln[slot];
+    let lt_new = clamp(contact_lt[slot] - slip / wt, -max_t, max_t);
+    let dlt = lt_new - contact_lt[slot];
+    contact_lt[slot] = lt_new;
+    s_pos[i] = s_pos[i] + tng * (dlt * im);
+    s_ang[i] = s_ang[i] + ii * rt * dlt;
+  }
+}
+
+fn solve_contacts(nb: u32, nseg: u32) {
+  for (var i = 0u; i < nb; i = i + 1u) {
+    let hl = k_half[i].x;
+    let rad = k_half[i].y;
+    if (hl < 1.0e-4) {
+      solve_circle(i, i * 2u, vec2<f32>(0.0, 0.0), rad, nseg);
+    } else {
+      solve_circle(i, i * 2u, vec2<f32>(hl, 0.0), rad, nseg);
+      solve_circle(i, i * 2u + 1u, vec2<f32>(-hl, 0.0), rad, nseg);
+    }
+  }
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let cid = gid.x;
+  if (cid >= params.pop_size) {
+    return;
+  }
+  if (fitness_states[cid].alive == 0u) {
+    return;
+  }
+
+  let nb = min(params.num_bodies, MAX_BODIES);
+  let nj = min(params.num_joints, MAX_JOINTS);
+  let nseg = params.num_terrain_segs;
+  let nsub = clamp(params.substeps, 1u, 32u);
+  let dt = params.dt;
+  let h = dt / f32(nsub);
+  let base_b = cid * MAX_BODIES;
+  let base_j = cid * MAX_JOINTS;
+  let base_w = cid * WEIGHTS_PER_CREATURE;
+
+  if (nb == 0u) {
+    return;
+  }
+
+  // ---- load creature + blueprints into thread-private memory ----
+  for (var i = 0u; i < nb; i = i + 1u) {
+    let st = body_states[base_b + i];
+    s_pos[i] = st.pos;
+    s_prev_pos[i] = st.prev_pos;
+    s_vel[i] = st.vel;
+    s_ang[i] = st.angle;
+    s_prev_ang[i] = st.prev_angle;
+    s_ang_vel[i] = st.ang_vel;
+    s_contact[i] = st.ground_contact;
+    s_frame_contact[i] = 0.0;
+    s_cnormal[i] = vec2<f32>(0.0, 1.0);
+    let bb = body_blueprints[i];
+    k_half[i] = bb.half_extents;
+    k_im[i] = bb.inv_mass;
+    k_ii[i] = bb.inv_inertia;
+    k_fric[i] = bb.friction;
+  }
+  for (var j = 0u; j < nj; j = j + 1u) {
+    let jb = joint_blueprints[j];
+    q_a[j] = min(jb.body_a, nb - 1u);
+    q_b[j] = min(jb.body_b, nb - 1u);
+    q_la[j] = jb.local_anchor_a;
+    q_lb[j] = jb.local_anchor_b;
+    q_min[j] = jb.min_angle;
+    q_max[j] = jb.max_angle;
+    q_torque[j] = jb.max_torque;
+    q_comp[j] = jb.compliance;
+    ratio_accum[j] = 0.0;
+  }
+
+  // ---- 60 Hz MLP forward pass ----
+  nn_in[0] = sin(s_ang[0]);
+  nn_in[1] = cos(s_ang[0]);
+  nn_in[2] = s_vel[0].x * 0.1;
+  nn_in[3] = s_vel[0].y * 0.1;
+  for (var j = 0u; j < nj; j = j + 1u) {
+    let a = q_a[j];
+    let b = q_b[j];
+    let rel = s_ang[b] - s_ang[a];
+    let mid = 0.5 * (q_min[j] + q_max[j]);
+    let half_range = max(0.5 * (q_max[j] - q_min[j]), 1.0e-3);
+    nn_in[4u + j] = clamp((rel - mid) / half_range, -3.0, 3.0);
+    nn_in[16u + j] = clamp((s_ang_vel[b] - s_ang_vel[a]) * 0.1, -5.0, 5.0);
+  }
+  for (var i = 0u; i < nb; i = i + 1u) {
+    let fslot = body_blueprints[i].foot_slot;
+    if (fslot < 4u) {
+      nn_in[28u + fslot] = s_contact[i];
+    }
+  }
+  for (var hh = 0u; hh < MLP_HIDDEN; hh = hh + 1u) {
+    var acc = brain_weights[base_w + B1_OFFSET + hh];
+    let row = base_w + W1_OFFSET + hh * MLP_IN;
+    for (var k = 0u; k < MLP_IN; k = k + 1u) {
+      acc = acc + brain_weights[row + k] * nn_in[k];
+    }
+    nn_hid[hh] = safe_tanh(acc);
+  }
+  for (var o = 0u; o < nj; o = o + 1u) {
+    var acc = brain_weights[base_w + B2_OFFSET + o];
+    let row = base_w + W2_OFFSET + o * MLP_HIDDEN;
+    for (var k = 0u; k < MLP_HIDDEN; k = k + 1u) {
+      acc = acc + brain_weights[row + k] * nn_hid[k];
+    }
+    var tv = safe_tanh(acc) * joint_blueprints[o].max_speed;
+    if (non_finite(tv)) {
+      tv = 0.0;
+    }
+    target_vel[o] = tv;
+  }
+
+  // ---- 360 Hz XPBD substeps ----
+  let grav = params.gravity;
+  for (var sub = 0u; sub < nsub; sub = sub + 1u) {
+    // Predict.
+    for (var i = 0u; i < nb; i = i + 1u) {
+      s_prev_pos[i] = s_pos[i];
+      s_prev_ang[i] = s_ang[i];
+      s_contact[i] = 0.0;
+      if (k_im[i] > 0.0) {
+        s_vel[i] = s_vel[i] + vec2<f32>(0.0, grav * h);
+        s_pos[i] = s_pos[i] + s_vel[i] * h;
+      }
+      if (k_ii[i] > 0.0) {
+        s_ang[i] = s_ang[i] + s_ang_vel[i] * h;
+      }
+    }
+    for (var j = 0u; j < nj; j = j + 1u) {
+      hinge_lambda[j] = vec2<f32>(0.0, 0.0);
+      motor_lambda[j] = 0.0;
+    }
+    for (var c = 0u; c < 32u; c = c + 1u) {
+      contact_ln[c] = 0.0;
+      contact_lt[c] = 0.0;
+    }
+
+    // Gauss-Seidel: joints first (2 iters), then terrain collisions, then post-contact projection.
+    for (var it = 0u; it < GS_ITERS; it = it + 1u) {
+      for (var j = 0u; j < nj; j = j + 1u) {
+        solve_hinge(j, h);
+      }
+      for (var j = 0u; j < nj; j = j + 1u) {
+        solve_motor(j, h);
+      }
+      for (var j = 0u; j < nj; j = j + 1u) {
+        solve_limit(j);
+      }
+    }
+    solve_contacts(nb, nseg);
+    // Post-contact hinge projection: ground reaction propagates up the legs.
+    // Motors run last so hinge drift from the projection cannot leak through
+    // as uncommanded joint creep (holds stance when target_vel == 0).
+    for (var j = 0u; j < nj; j = j + 1u) {
+      solve_hinge(j, h);
+    }
+    for (var j = 0u; j < nj; j = j + 1u) {
+      solve_motor(j, h);
+      solve_limit(j);
+    }
+
+    for (var j = 0u; j < nj; j = j + 1u) {
+      let max_l = q_torque[j] * h * h;
+      if (max_l > 0.0) {
+        ratio_accum[j] = ratio_accum[j] + min(abs(motor_lambda[j]) / max_l, 1.0);
+      }
+    }
+
+    // Derive velocities.
+    let inv_h = 1.0 / h;
+    for (var i = 0u; i < nb; i = i + 1u) {
+      var v = (s_pos[i] - s_prev_pos[i]) * inv_h;
+      var av = (s_ang[i] - s_prev_ang[i]) * inv_h;
+      if (s_contact[i] > 0.5) {
+        let n = s_cnormal[i];
+        let vn = dot(v, n);
+        if (vn < 0.0) {
+          v = v - n * vn;
+        }
+        av = av / (1.0 + GROUND_ANG_DAMP * h);
+        s_frame_contact[i] = 1.0;
+      }
+      v = v / (1.0 + AIR_LIN_DAMP * h);
+      av = av / (1.0 + AIR_ANG_DAMP * h);
+      s_vel[i] = clamp(v, vec2<f32>(-VEL_LIMIT), vec2<f32>(VEL_LIMIT));
+      s_ang_vel[i] = clamp(av, -ANGVEL_LIMIT, ANGVEL_LIMIT);
+    }
+  }
+
+  // ---- validity check (NaN / Inf / out of bounds) ----
+  var valid = true;
+  for (var i = 0u; i < nb; i = i + 1u) {
+    let p = s_pos[i];
+    let v = s_vel[i];
+    if (non_finite(p.x) || non_finite(p.y) || non_finite(v.x) || non_finite(v.y) ||
+        non_finite(s_ang[i]) || non_finite(s_ang_vel[i]) ||
+        p.y < WORLD_MIN_Y || abs(p.x) > WORLD_MAX_ABS || p.y > WORLD_MAX_ABS ||
+        abs(s_ang[i]) > 1000.0) {
+      valid = false;
+    }
+  }
+
+  var fs = fitness_states[cid];
+  if (!valid) {
+    // Keep last valid pose in body_states for rendering; mark dead.
+    fs.alive = 0u;
+    fitness_states[cid] = fs;
+    for (var j = 0u; j < nj; j = j + 1u) {
+      var jt: JointTelemetry;
+      joint_telemetry[base_j + j] = jt;
+    }
+    return;
+  }
+
+  // ---- write back once per frame ----
+  for (var i = 0u; i < nb; i = i + 1u) {
+    var st: BodyState;
+    st.pos = s_pos[i];
+    st.prev_pos = s_prev_pos[i];
+    st.vel = s_vel[i];
+    st.angle = s_ang[i];
+    st.prev_angle = s_prev_ang[i];
+    st.ang_vel = s_ang_vel[i];
+    st.ground_contact = s_frame_contact[i];
+    st._pad = vec2<f32>(0.0, 0.0);
+    body_states[base_b + i] = st;
+  }
+  let inv_sub = 1.0 / f32(nsub);
+  for (var j = 0u; j < nj; j = j + 1u) {
+    var jt: JointTelemetry;
+    jt.target_vel = target_vel[j];
+    jt.applied_torque_ratio = clamp(ratio_accum[j] * inv_sub, 0.0, 1.0);
+    jt._pad = vec2<f32>(0.0, 0.0);
+    joint_telemetry[base_j + j] = jt;
+  }
+
+  let tx = s_pos[0].x;
+  fs.current_x = tx;
+  fs.max_x = max(fs.max_x, tx);
+  fs.upright_accum = fs.upright_accum + max(0.0, cos(s_ang[0])) * dt;
+  fs.alive = 1u;
+  fitness_states[cid] = fs;
+}
+`;
+
+// -----------------------------------------------------------------------------
+// Default creature: biomechanical quadruped (9 bodies, 8 actuated hinges)
+// Capsule local +X is the bone axis. Legs hang with initAngle = -PI/2 so local
+// +X points down (hip/knee end at local -X, distal end at local +X).
+// -----------------------------------------------------------------------------
+function rotJS(a, v) {
+  const c = Math.cos(a);
+  const s = Math.sin(a);
+  return [c * v[0] - s * v[1], s * v[0] + c * v[1]];
+}
+
+function createDefaultQuadrupedBlueprint() {
+  const TORSO_HL = 0.50;
+  const TORSO_R = 0.10;
+  const UPPER_HL = 0.21;
+  const UPPER_R = 0.05;
+  const LOWER_HL = 0.22;
+  const LOWER_R = 0.04;
+  const HIP_X = 0.40;
+  const HIP_Y = -0.04;
+  const CLEARANCE = 0.04; // foot pad bottom spawns 4 cm above y = 0
+  const LEG_ANGLE = -Math.PI / 2;
+
+  // Torso height so the lowest foot pad sits exactly CLEARANCE above ground.
+  const torsoY = -HIP_Y + 2 * UPPER_HL + 2 * LOWER_HL + LOWER_R + CLEARANCE;
+  const torsoPos = [0, torsoY];
+
+  const bodies = [
+    {
+      name: 'torso',
+      halfLength: TORSO_HL,
+      radius: TORSO_R,
+      mass: 9.0,
+      friction: 0.6,
+      zLayer: 0.0,
+      initPos: torsoPos,
+      initAngle: 0.0,
+      footSlot: null,
+    },
+  ];
+  const joints = [];
+
+  // Leg order: FL, FR, HL, HR  (front = +X / direction of travel)
+  const legs = [
+    { tag: 'FL', x: +HIP_X, z: +0.22, front: true, slot: 0 },
+    { tag: 'FR', x: +HIP_X, z: -0.22, front: true, slot: 1 },
+    { tag: 'HL', x: -HIP_X, z: +0.22, front: false, slot: 2 },
+    { tag: 'HR', x: -HIP_X, z: -0.22, front: false, slot: 3 },
+  ];
+
+  const hipRest = LEG_ANGLE - 0.0; // rel = upper - torso = -PI/2
+  for (const leg of legs) {
+    // Hip anchor in torso frame -> world.
+    const hipLocal = [leg.x, HIP_Y];
+    const hipW = [torsoPos[0] + rotJS(0, hipLocal)[0], torsoPos[1] + rotJS(0, hipLocal)[1]];
+
+    const upperAnchorHip = [-UPPER_HL, 0];
+    const upperAnchorKnee = [UPPER_HL, 0];
+    const ua = rotJS(LEG_ANGLE, upperAnchorHip);
+    const upperPos = [hipW[0] - ua[0], hipW[1] - ua[1]];
+    const kneeOff = rotJS(LEG_ANGLE, upperAnchorKnee);
+    const kneeW = [upperPos[0] + kneeOff[0], upperPos[1] + kneeOff[1]];
+
+    const lowerAnchorKnee = [-LOWER_HL, 0];
+    const la = rotJS(LEG_ANGLE, lowerAnchorKnee);
+    const lowerPos = [kneeW[0] - la[0], kneeW[1] - la[1]];
+
+    const upperIdx = bodies.length;
+    bodies.push({
+      name: `${leg.tag}_upper`,
+      halfLength: UPPER_HL,
+      radius: UPPER_R,
+      mass: 1.2,
+      friction: 0.6,
+      zLayer: leg.z,
+      initPos: upperPos,
+      initAngle: LEG_ANGLE,
+      footSlot: null,
+    });
+    const lowerIdx = bodies.length;
+    bodies.push({
+      name: `${leg.tag}_lower`,
+      halfLength: LOWER_HL,
+      radius: LOWER_R,
+      mass: 0.6,
+      friction: 1.2, // high-grip foot pad
+      zLayer: leg.z,
+      initPos: lowerPos,
+      initAngle: LEG_ANGLE,
+      footSlot: leg.slot,
+    });
+
+    joints.push({
+      name: `${leg.tag}_hip`,
+      bodyA: 0,
+      bodyB: upperIdx,
+      localAnchorA: hipLocal,
+      localAnchorB: upperAnchorHip,
+      minAngle: hipRest - 1.05,
+      maxAngle: hipRest + 1.05,
+      maxTorque: 105.0,
+      compliance: 0.0,
+      maxSpeed: 10.5,
+      restAngle: hipRest,
+    });
+    // Front "elbows" fold foot backward (negative rel); hind "hocks" forward.
+    joints.push({
+      name: `${leg.tag}_knee`,
+      bodyA: upperIdx,
+      bodyB: lowerIdx,
+      localAnchorA: upperAnchorKnee,
+      localAnchorB: lowerAnchorKnee,
+      minAngle: leg.front ? -1.55 : -0.25,
+      maxAngle: leg.front ? 0.25 : 1.55,
+      maxTorque: 68.0,
+      compliance: 0.0,
+      maxSpeed: 12.5,
+      restAngle: 0.0,
+    });
+  }
+
+  return {
+    id: 'quadruped-v0',
+    name: 'KINEMATICA Quadruped Mk0',
+    bodies,
+    joints,
+  };
+}
+
+/** Max hinge anchor mismatch (metres) at spawn — 0 (to fp precision) for the default. */
+function measureBlueprintAnchorError(blueprint) {
+  let maxErr = 0;
+  for (const j of blueprint.joints) {
+    const A = blueprint.bodies[j.bodyA];
+    const B = blueprint.bodies[j.bodyB];
+    const ra = rotJS(A.initAngle, j.localAnchorA);
+    const rb = rotJS(B.initAngle, j.localAnchorB);
+    const ex = A.initPos[0] + ra[0] - (B.initPos[0] + rb[0]);
+    const ey = A.initPos[1] + ra[1] - (B.initPos[1] + rb[1]);
+    maxErr = Math.max(maxErr, Math.hypot(ex, ey));
+  }
+  return maxErr;
+}
+
+function createRunwayTerrain() {
+  return [{ p0: [-15, 0], p1: [120, 0], friction: 1.0 }];
+}
+
+// -----------------------------------------------------------------------------
+// Byte-exact packers
+// -----------------------------------------------------------------------------
+function pick(obj, camel, snake, dflt) {
+  if (obj && obj[camel] !== undefined && obj[camel] !== null) return obj[camel];
+  if (obj && obj[snake] !== undefined && obj[snake] !== null) return obj[snake];
+  return dflt;
+}
+
+/**
+ * params: { numBodies, numJoints, numTerrainSegs, substeps, dt, gravity,
+ *           generation, stepIndex, popSize, spawnTiltJitter, frictionScale,
+ *           seed, stepsPerGen }  (snake_case keys also accepted)
+ */
+function packSimParams(params = {}, outBuf) {
+  const C = SIM_CONSTANTS;
+  const buf =
+    outBuf instanceof ArrayBuffer && outBuf.byteLength >= C.SIM_PARAMS_BYTES
+      ? outBuf
+      : new ArrayBuffer(C.SIM_PARAMS_BYTES);
+  const dv = new DataView(buf);
+  const u = (off, v) => dv.setUint32(off, (Number(v) >>> 0), true);
+  const f = (off, v) => dv.setFloat32(off, Number(v), true);
+  u(0, pick(params, 'numBodies', 'num_bodies', 0));
+  u(4, pick(params, 'numJoints', 'num_joints', 0));
+  u(8, pick(params, 'numTerrainSegs', 'num_terrain_segs', 0));
+  u(12, pick(params, 'substeps', 'substeps', C.SUBSTEPS));
+  f(16, pick(params, 'dt', 'dt', C.FIXED_DT));
+  f(20, pick(params, 'gravity', 'gravity', C.GRAVITY));
+  u(24, pick(params, 'generation', 'generation', 0));
+  u(28, pick(params, 'stepIndex', 'step_index', 0));
+  u(32, pick(params, 'popSize', 'pop_size', C.POP_SIZE));
+  f(36, pick(params, 'spawnTiltJitter', 'spawn_tilt_jitter', 0));
+  f(40, pick(params, 'frictionScale', 'friction_scale', 1));
+  u(44, pick(params, 'seed', 'seed', 0));
+  u(48, pick(params, 'stepsPerGen', 'steps_per_gen', 0));
+  u(52, 0);
+  u(56, 0);
+  u(60, 0);
+  return buf;
+}
+
+function bodyInertia(mass, halfLength, radius) {
+  const w = 2 * halfLength + 2 * radius; // capsule full length (incl. caps)
+  const hgt = 2 * radius;
+  return (1 / 12) * mass * (w * w + hgt * hgt);
+}
+
+/** bodies: BodyBlueprintDef[] (or a blueprint object with .bodies). Always 16 slots (768 B). */
+function packBodyBlueprints(bodies) {
+  const C = SIM_CONSTANTS;
+  const list = Array.isArray(bodies) ? bodies : (bodies && bodies.bodies) || [];
+  if (list.length > C.MAX_BODIES) throw new Error(`packBodyBlueprints: ${list.length} > MAX_BODIES`);
+  const buf = new ArrayBuffer(C.BODY_BLUEPRINT_BYTES * C.MAX_BODIES);
+  const dv = new DataView(buf);
+  list.forEach((b, i) => {
+    const o = i * C.BODY_BLUEPRINT_BYTES;
+    const mass = Number(b.mass) || 0;
+    const hl = Number(b.halfLength) || 0;
+    const r = Number(b.radius) || 0;
+    const invMass = mass > 0 ? 1 / mass : 0;
+    const I = mass > 0 ? bodyInertia(mass, hl, r) : 0;
+    const invI = I > 0 ? 1 / I : 0;
+    const slot =
+      b.footSlot === null || b.footSlot === undefined || b.footSlot < 0
+        ? C.NO_FOOT_SLOT
+        : b.footSlot >>> 0;
+    dv.setFloat32(o + 0, hl, true);
+    dv.setFloat32(o + 4, r, true);
+    dv.setFloat32(o + 8, invMass, true);
+    dv.setFloat32(o + 12, invI, true);
+    dv.setFloat32(o + 16, b.friction ?? 0.8, true);
+    dv.setFloat32(o + 20, b.zLayer ?? 0, true);
+    dv.setFloat32(o + 24, b.initPos ? b.initPos[0] : 0, true);
+    dv.setFloat32(o + 28, b.initPos ? b.initPos[1] : 0, true);
+    dv.setFloat32(o + 32, b.initAngle ?? 0, true);
+    dv.setUint32(o + 36, slot, true);
+    dv.setFloat32(o + 40, 0, true);
+    dv.setFloat32(o + 44, 0, true);
+  });
+  return buf;
+}
+
+/** joints: JointBlueprintDef[] (or a blueprint with .joints). Always 12 slots (576 B). */
+function packJointBlueprints(joints) {
+  const C = SIM_CONSTANTS;
+  const list = Array.isArray(joints) ? joints : (joints && joints.joints) || [];
+  if (list.length > C.MAX_JOINTS) throw new Error(`packJointBlueprints: ${list.length} > MAX_JOINTS`);
+  const buf = new ArrayBuffer(C.JOINT_BLUEPRINT_BYTES * C.MAX_JOINTS);
+  const dv = new DataView(buf);
+  list.forEach((j, i) => {
+    const o = i * C.JOINT_BLUEPRINT_BYTES;
+    dv.setUint32(o + 0, j.bodyA >>> 0, true);
+    dv.setUint32(o + 4, j.bodyB >>> 0, true);
+    dv.setFloat32(o + 8, j.localAnchorA[0], true);
+    dv.setFloat32(o + 12, j.localAnchorA[1], true);
+    dv.setFloat32(o + 16, j.localAnchorB[0], true);
+    dv.setFloat32(o + 20, j.localAnchorB[1], true);
+    dv.setFloat32(o + 24, j.minAngle, true);
+    dv.setFloat32(o + 28, j.maxAngle, true);
+    dv.setFloat32(o + 32, j.maxTorque, true);
+    dv.setFloat32(o + 36, j.compliance ?? 0, true);
+    dv.setFloat32(o + 40, j.maxSpeed, true);
+    dv.setFloat32(o + 44, j.restAngle ?? 0.5 * (j.minAngle + j.maxAngle), true);
+  });
+  return buf;
+}
+
+/** segments: Array<{p0, p1, friction}>. Normal = left normal of p0->p1 (up for left-to-right). */
+function packTerrainSegments(segments) {
+  const C = SIM_CONSTANTS;
+  const list = segments || [];
+  const n = Math.max(1, list.length); // never a zero-sized storage buffer
+  const buf = new ArrayBuffer(C.TERRAIN_SEGMENT_BYTES * n);
+  const dv = new DataView(buf);
+  list.forEach((s, i) => {
+    const o = i * C.TERRAIN_SEGMENT_BYTES;
+    const dx = s.p1[0] - s.p0[0];
+    const dy = s.p1[1] - s.p0[1];
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = s.normal ? s.normal[0] : -dy / len;
+    const ny = s.normal ? s.normal[1] : dx / len;
+    dv.setFloat32(o + 0, s.p0[0], true);
+    dv.setFloat32(o + 4, s.p0[1], true);
+    dv.setFloat32(o + 8, s.p1[0], true);
+    dv.setFloat32(o + 12, s.p1[1], true);
+    dv.setFloat32(o + 16, nx, true);
+    dv.setFloat32(o + 20, ny, true);
+    dv.setFloat32(o + 24, s.friction ?? 1.0, true);
+    dv.setFloat32(o + 28, 0, true);
+  });
+  return buf;
+}
+
+return { SIM_CONSTANTS, WGSL_RESET_SHADER, WGSL_STEP_SHADER, createDefaultQuadrupedBlueprint, createRunwayTerrain, measureBlueprintAnchorError, packSimParams, packBodyBlueprints, packJointBlueprints, packTerrainSegments };
+})();
+
+// =============================================================================
+// SECTION 2: WEBGPU PIPELINE & EVOLUTION ENGINE
+// =============================================================================
+const GPUEngine = ((WGSLCore) => {
+
+const {
+  SIM_CONSTANTS,
+  WGSL_RESET_SHADER,
+  WGSL_STEP_SHADER,
+  createDefaultQuadrupedBlueprint,
+  createRunwayTerrain,
+  packBodyBlueprints,
+  packJointBlueprints,
+  packTerrainSegments,
+} = WGSLCore;
+// Project KINEMATICA — File 2: GPU Pipeline & Evolution
+// Pure browser ES module. Zero external deps; imports only from ./wgsl-core.js.
+// Conforms to _staging/CONTRACT.md (File 2) and PHYSICS_SPEC.md.
+
+const C = SIM_CONSTANTS;
+const MAX_BODIES = C.MAX_BODIES;
+const MAX_JOINTS = C.MAX_JOINTS;
+const WG = C.WORKGROUP_SIZE;
+const WPC = C.WEIGHTS_PER_CREATURE;
+const GOAL = C.GOAL_DISTANCE;
+const STEP_INDEX_SEQ_LEN = 65536; // u32 sequence used to advance params.step_index between passes
+const WEIGHT_CLAMP = 4.0;
+
+// ---------------------------------------------------------------------------
+// Deterministic PRNG: Mulberry32 + Box-Muller Gaussian
+// ---------------------------------------------------------------------------
+class Rng {
+  constructor(seed = 1337) { this.reseed(seed); }
+  reseed(seed) {
+    this.state = (seed >>> 0) || 0x9e3779b9;
+    this._spare = null;
+  }
+  next() { // uniform [0, 1)
+    let t = (this.state = (this.state + 0x6d2b79f5) >>> 0);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  int(n) { return Math.floor(this.next() * n); }
+  u32() { return Math.floor(this.next() * 4294967296) >>> 0; }
+  gauss() {
+    if (this._spare !== null) { const s = this._spare; this._spare = null; return s; }
+    let u = 0;
+    while (u <= 1e-12) u = this.next();
+    const v = this.next();
+    const r = Math.sqrt(-2.0 * Math.log(u));
+    const th = 2.0 * Math.PI * v;
+    this._spare = r * Math.sin(th);
+    return r * Math.cos(th);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+const ADAPTER_OPTS = { powerPreference: 'high-performance' };
+
+function adapterNameOf(adapter) {
+  try {
+    const info = adapter && adapter.info;
+    if (info) {
+      const parts = [info.vendor, info.architecture, info.device, info.description].filter(Boolean);
+      if (parts.length) return parts.join(' ');
+    }
+  } catch (_) { /* ignore */ }
+  return 'Unknown GPU adapter';
+}
+
+function align4(n) { return Math.ceil(n / 4) * 4; }
+
+function median(sortedAsc) {
+  const n = sortedAsc.length;
+  if (!n) return 0;
+  const m = n >> 1;
+  return n % 2 ? sortedAsc[m] : 0.5 * (sortedAsc[m - 1] + sortedAsc[m]);
+}
+
+function now() {
+  return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+}
+
+/** Pack SimParams exactly per CONTRACT.md §2 (64 bytes). */
+function packSimParamsLocal(p, out) {
+  const buf = out || new ArrayBuffer(C.SIM_PARAMS_BYTES);
+  const u = new Uint32Array(buf);
+  const f = new Float32Array(buf);
+  u[0] = p.numBodies >>> 0;
+  u[1] = p.numJoints >>> 0;
+  u[2] = p.numTerrainSegs >>> 0;
+  u[3] = p.substeps >>> 0;
+  f[4] = p.dt;
+  f[5] = p.gravity;
+  u[6] = p.generation >>> 0;
+  u[7] = p.stepIndex >>> 0;
+  u[8] = p.popSize >>> 0;
+  f[9] = p.spawnTiltJitter;
+  f[10] = p.frictionScale;
+  u[11] = p.seed >>> 0;
+  u[12] = p.stepsPerGen >>> 0;
+  u[13] = 0; u[14] = 0; u[15] = 0;
+  return buf;
+}
+
+/**
+ * Derive explicit bind group layout entries from the @group(0) declarations in a WGSL source,
+ * so access modes (read vs read_write) always match the shader exactly.
+ */
+function parseBindings(src) {
+  const clean = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  const re = /((?:@\w+\s*\(\s*\d+\s*\)\s*)+)var\s*<\s*(uniform|storage)\s*(?:,\s*(read_write|read))?\s*>\s*(\w+)/g;
+  const out = new Map();
+  let m;
+  while ((m = re.exec(clean))) {
+    const attrs = m[1];
+    const g = /@group\s*\(\s*(\d+)\s*\)/.exec(attrs);
+    const b = /@binding\s*\(\s*(\d+)\s*\)/.exec(attrs);
+    if (!b || (g && +g[1] !== 0)) continue;
+    const binding = +b[1];
+    let type;
+    if (m[2] === 'uniform') type = 'uniform';
+    else type = m[3] === 'read_write' ? 'storage' : 'read-only-storage';
+    out.set(binding, { binding, type, name: m[4] });
+  }
+  return [...out.values()].sort((a, b2) => a.binding - b2.binding);
+}
+
+const FALLBACK_RESET_BINDINGS = [
+  { binding: 0, type: 'uniform' },
+  { binding: 1, type: 'read-only-storage' },
+  { binding: 5, type: 'storage' },
+  { binding: 6, type: 'storage' },
+  { binding: 7, type: 'storage' },
+];
+const FALLBACK_STEP_BINDINGS = [
+  { binding: 0, type: 'uniform' },
+  { binding: 1, type: 'read-only-storage' },
+  { binding: 2, type: 'read-only-storage' },
+  { binding: 3, type: 'read-only-storage' },
+  { binding: 4, type: 'read-only-storage' },
+  { binding: 5, type: 'storage' },
+  { binding: 6, type: 'storage' },
+  { binding: 7, type: 'storage' },
+];
+
+// ---------------------------------------------------------------------------
+// checkWebGPUSupport
+// ---------------------------------------------------------------------------
+async function checkWebGPUSupport() {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.gpu) {
+      return { ok: false, error: 'WebGPU is not available in this browser (navigator.gpu missing). Use a recent Chrome, Edge, or Safari with WebGPU enabled.' };
+    }
+    const adapter = await navigator.gpu.requestAdapter(ADAPTER_OPTS);
+    if (!adapter) {
+      return { ok: false, error: 'No WebGPU adapter found. Your GPU or driver may be blocklisted.' };
+    }
+    const adapterName = adapterNameOf(adapter);
+    const L = adapter.limits;
+    const weightsBytes = C.POP_SIZE * WPC * 4;
+    const bodyStateBytes = C.POP_SIZE * MAX_BODIES * C.BODY_STATE_BYTES;
+    const needBinding = Math.max(weightsBytes, bodyStateBytes);
+    if (L.maxStorageBuffersPerShaderStage < 7) {
+      return { ok: false, adapterName, error: `GPU supports only ${L.maxStorageBuffersPerShaderStage} storage buffers per shader stage (need 7).` };
+    }
+    if (L.maxStorageBufferBindingSize < needBinding) {
+      return { ok: false, adapterName, error: `GPU maxStorageBufferBindingSize ${L.maxStorageBufferBindingSize} < required ${needBinding} bytes.` };
+    }
+    if (L.maxBufferSize < needBinding) {
+      return { ok: false, adapterName, error: `GPU maxBufferSize ${L.maxBufferSize} < required ${needBinding} bytes.` };
+    }
+    if (L.maxComputeWorkgroupSizeX < WG || L.maxComputeInvocationsPerWorkgroup < WG) {
+      return { ok: false, adapterName, error: `GPU compute workgroup limits too small (need ${WG}).` };
+    }
+    return { ok: true, adapterName };
+  } catch (e) {
+    return { ok: false, error: `WebGPU initialization failed: ${e && e.message ? e.message : e}` };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// KinematicaEngine
+// ---------------------------------------------------------------------------
+class KinematicaEngine {
+  constructor(options = {}) {
+    this.popSize = Math.max(1, Math.min(options.popSize ?? C.POP_SIZE, 1 << 20)) | 0;
+    this.stepsPerGen = (options.stepsPerGen ?? 480) | 0;
+    this.seed = (options.seed ?? 1337) >>> 0;
+    this.baseSigma = options.sigma ?? 0.08;
+    this.currentSigma = this.baseSigma;
+    this.eliteFraction = options.eliteFraction ?? 0.05;
+    this.tournamentK = Math.max(1, (options.tournamentK ?? 5) | 0);
+
+    this.rng = new Rng(this.seed);
+
+    this.device = null;
+    this.adapter = null;
+    this.adapterName = '';
+    this.buffers = null;
+    this.blueprint = null;
+    this.terrain = null;
+    this.destroyed = false;
+
+    // Sim param state
+    this.activePop = this.popSize;
+    this.spawnTiltJitter = 0;
+    this.frictionScale = 1;
+    this.simSeed = this.seed;
+    this._paramsBuf = new ArrayBuffer(C.SIM_PARAMS_BYTES);
+
+    // Counters
+    this.generation = 0;
+    this.stepCount = 0;          // steps since last reset
+    this.totalStepsSimulated = 0; // steps * activePop creatures-agnostic frame count
+
+    // Weights (CPU mirror of GPU brain_weights)
+    this.weights = new Float32Array(this.popSize * WPC);
+    this._scratch = new Float32Array(this.popSize * WPC);
+    this._trialBackup = null;
+    this.trialActive = false;
+
+    // Evolution stats
+    this._resetEvolutionStats();
+
+    // Readback guards
+    this._fitnessLock = Promise.resolve(); // serializes all fitnessReadback users
+    this.readbackInFlight = false;          // joint telemetry readback guard
+    this._lastJointRatios = new Float32Array(0);
+  }
+
+  _resetEvolutionStats() {
+    this.bestEverWeights = null;
+    this.allTimeBestMaxX = -Infinity;
+    this.allTimeBestFitness = -Infinity;
+    this.timeToGoalSec = null;
+    this.stagnantGens = 0;
+    this.lastStats = null;
+    this.history = [];
+    this._wallAccumMs = 0;
+    this._wallStartMs = null; // null = clock paused/not started
+  }
+
+  // ---------------- wall clock (only runs while simulating) ----------------
+  _startClock() { if (this._wallStartMs === null) this._wallStartMs = now(); }
+  pauseClock() {
+    if (this._wallStartMs !== null) { this._wallAccumMs += now() - this._wallStartMs; this._wallStartMs = null; }
+  }
+  resumeClock() { this._startClock(); }
+  get elapsedWallSec() {
+    const live = this._wallStartMs !== null ? now() - this._wallStartMs : 0;
+    return (this._wallAccumMs + live) / 1000;
+  }
+
+  // ---------------------------------------------------------------- init
+  async init(blueprint, terrain) {
+    if (typeof navigator === 'undefined' || !navigator.gpu) throw new Error('WebGPU not supported (navigator.gpu missing).');
+    const adapter = await navigator.gpu.requestAdapter(ADAPTER_OPTS);
+    if (!adapter) throw new Error('No WebGPU adapter available.');
+    this.adapter = adapter;
+    this.adapterName = adapterNameOf(adapter);
+
+    // Request the adapter's higher limits where useful (visualizer shares this device).
+    const requiredLimits = {};
+    const wantKeys = [
+      'maxStorageBufferBindingSize', 'maxBufferSize', 'maxStorageBuffersPerShaderStage',
+      'maxComputeWorkgroupsPerDimension', 'maxStorageBuffersInVertexStage', 'maxStorageBuffersInFragmentStage',
+      'maxBindingsPerBindGroup',
+    ];
+    for (const k of wantKeys) {
+      const v = adapter.limits && adapter.limits[k];
+      if (typeof v === 'number' && Number.isFinite(v)) requiredLimits[k] = v;
+    }
+    let device;
+    try {
+      device = await adapter.requestDevice({ requiredLimits });
+    } catch (e) {
+      console.warn('[Kinematica] requestDevice with raised limits failed, retrying defaults:', e);
+      device = await adapter.requestDevice();
+    }
+    this.device = device;
+    device.lost.then((info) => {
+      if (!this.destroyed) console.error(`[Kinematica] GPU device lost (${info.reason}): ${info.message}`);
+      this.deviceLost = info;
+    });
+    if ('onuncapturederror' in device) {
+      device.onuncapturederror = (ev) => console.error('[Kinematica] Uncaptured WebGPU error:', ev.error && ev.error.message);
+    }
+
+    this.blueprint = blueprint || createDefaultQuadrupedBlueprint();
+    this.terrain = terrain || createRunwayTerrain();
+    this.numBodies = Math.min(this.blueprint.bodies.length, MAX_BODIES);
+    this.numJoints = Math.min(this.blueprint.joints.length, MAX_JOINTS);
+    this.numTerrainSegs = this.terrain.length;
+
+    // ---- shaders + pipelines
+    const resetModule = await this._compile('reset', WGSL_RESET_SHADER);
+    const stepModule = await this._compile('step', WGSL_STEP_SHADER);
+    this._stepUsesStepIndex = /\bstep_index\b/.test(WGSL_STEP_SHADER.replace(/\bstep_index\s*:/g, ''));
+
+    this.resetBindingDefs = parseBindings(WGSL_RESET_SHADER);
+    if (!this.resetBindingDefs.length) this.resetBindingDefs = FALLBACK_RESET_BINDINGS;
+    this.stepBindingDefs = parseBindings(WGSL_STEP_SHADER);
+    if (!this.stepBindingDefs.length) this.stepBindingDefs = FALLBACK_STEP_BINDINGS;
+
+    this.resetPipeline = await this._makePipeline('reset', resetModule, this.resetBindingDefs);
+    this.stepPipeline = await this._makePipeline('step', stepModule, this.stepBindingDefs);
+
+    // ---- buffers
+    this._createBuffers();
+    this._uploadStatic();
+
+    this.resetBindGroup = this._makeBindGroup('reset', this.resetPipeline, this.resetBindingDefs);
+    this.stepBindGroup = this._makeBindGroup('step', this.stepPipeline, this.stepBindingDefs);
+
+    // ---- population
+    this._initPopulationWeights();
+    this._uploadAllWeights();
+    this.resetSimulation();
+    return this;
+  }
+
+  async _compile(label, code) {
+    if (typeof code !== 'string' || !code.length) throw new Error(`[Kinematica] WGSL ${label} shader source is empty.`);
+    const device = this.device;
+    device.pushErrorScope('validation');
+    const module = device.createShaderModule({ label: `kinematica-${label}`, code });
+    const info = await module.getCompilationInfo();
+    const scopeErr = await device.popErrorScope();
+    const errors = info.messages.filter((m) => m.type === 'error');
+    for (const m of info.messages) {
+      if (m.type !== 'error') console.warn(`[Kinematica] WGSL ${label} ${m.type} @${m.lineNum}:${m.linePos}: ${m.message}`);
+    }
+    if (errors.length || scopeErr) {
+      const lines = code.split('\n');
+      const detail = errors.map((m) => {
+        const src = lines[m.lineNum - 1] ?? '';
+        return `  line ${m.lineNum}:${m.linePos}: ${m.message}\n    > ${src.trim()}`;
+      }).join('\n');
+      const msg = `[Kinematica] WGSL ${label} shader failed to compile:\n${detail || (scopeErr && scopeErr.message)}`;
+      console.error(msg);
+      throw new Error(msg);
+    }
+    return module;
+  }
+
+  async _makePipeline(label, module, defs) {
+    const device = this.device;
+    const layout = device.createBindGroupLayout({
+      label: `kinematica-${label}-bgl`,
+      entries: defs.map((d) => ({ binding: d.binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: d.type } })),
+    });
+    const desc = {
+      label: `kinematica-${label}-pipeline`,
+      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      compute: { module, entryPoint: 'main' },
+    };
+    // Use the shader's entry point name if it isn't 'main'.
+    const ep = this._findEntryPoint(label === 'reset' ? WGSL_RESET_SHADER : WGSL_STEP_SHADER);
+    if (ep) desc.compute.entryPoint = ep;
+    try {
+      return await device.createComputePipelineAsync(desc);
+    } catch (e) {
+      console.warn(`[Kinematica] explicit ${label} pipeline layout failed (${e && e.message}); falling back to layout 'auto'.`);
+      desc.layout = 'auto';
+      return await device.createComputePipelineAsync(desc);
+    }
+  }
+
+  _findEntryPoint(src) {
+    const m = /@compute[\s\S]*?fn\s+(\w+)\s*\(/.exec(src.replace(/\/\/[^\n]*/g, ''));
+    return m ? m[1] : null;
+  }
+
+  _createBuffers() {
+    const d = this.device;
+    const U = GPUBufferUsage;
+    const mk = (label, size, usage) => d.createBuffer({ label: `kinematica-${label}`, size: align4(Math.max(size, 16)), usage });
+    const P = this.popSize;
+    this.buffers = {
+      simParams: mk('simParams', C.SIM_PARAMS_BYTES, U.UNIFORM | U.COPY_DST),
+      bodyBlueprints: mk('bodyBlueprints', MAX_BODIES * C.BODY_BLUEPRINT_BYTES, U.STORAGE | U.COPY_DST | U.COPY_SRC),
+      jointBlueprints: mk('jointBlueprints', MAX_JOINTS * C.JOINT_BLUEPRINT_BYTES, U.STORAGE | U.COPY_DST | U.COPY_SRC),
+      terrainSegments: mk('terrainSegments', Math.max(1, this.numTerrainSegs) * C.TERRAIN_SEGMENT_BYTES, U.STORAGE | U.COPY_DST | U.COPY_SRC),
+      brainWeights: mk('brainWeights', P * WPC * 4, U.STORAGE | U.COPY_DST | U.COPY_SRC),
+      bodyStates: mk('bodyStates', P * MAX_BODIES * C.BODY_STATE_BYTES, U.STORAGE | U.COPY_DST | U.COPY_SRC),
+      jointTelemetry: mk('jointTelemetry', P * MAX_JOINTS * C.JOINT_TELEMETRY_BYTES, U.STORAGE | U.COPY_DST | U.COPY_SRC),
+      fitnessStates: mk('fitnessStates', P * C.FITNESS_STATE_BYTES, U.STORAGE | U.COPY_DST | U.COPY_SRC),
+    };
+    this.fitnessReadback = mk('fitnessReadback', P * C.FITNESS_STATE_BYTES, U.MAP_READ | U.COPY_DST);
+    this.jointReadback = mk('jointReadback', MAX_JOINTS * C.JOINT_TELEMETRY_BYTES, U.MAP_READ | U.COPY_DST);
+
+    // u32 sequence 0..N-1 so step_index can be advanced between passes inside one encoder (no CPU round-trip).
+    this.stepIndexSeq = d.createBuffer({ label: 'kinematica-stepIndexSeq', size: STEP_INDEX_SEQ_LEN * 4, usage: U.COPY_SRC, mappedAtCreation: true });
+    const seq = new Uint32Array(this.stepIndexSeq.getMappedRange());
+    for (let i = 0; i < STEP_INDEX_SEQ_LEN; i++) seq[i] = i;
+    this.stepIndexSeq.unmap();
+  }
+
+  _writePadded(buffer, data) {
+    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const n = Math.min(align4(bytes.byteLength), buffer.size);
+    const padded = new Uint8Array(n);
+    padded.set(bytes.subarray(0, Math.min(bytes.byteLength, n)));
+    this.device.queue.writeBuffer(buffer, 0, padded);
+  }
+
+  _uploadStatic() {
+    this._writePadded(this.buffers.bodyBlueprints, packBodyBlueprints(this.blueprint.bodies.slice(0, MAX_BODIES)));
+    this._writePadded(this.buffers.jointBlueprints, packJointBlueprints(this.blueprint.joints.slice(0, MAX_JOINTS)));
+    if (this.numTerrainSegs > 0) this._writePadded(this.buffers.terrainSegments, packTerrainSegments(this.terrain));
+  }
+
+  _makeBindGroup(label, pipeline, defs) {
+    const map = {
+      0: this.buffers.simParams,
+      1: this.buffers.bodyBlueprints,
+      2: this.buffers.jointBlueprints,
+      3: this.buffers.terrainSegments,
+      4: this.buffers.brainWeights,
+      5: this.buffers.bodyStates,
+      6: this.buffers.jointTelemetry,
+      7: this.buffers.fitnessStates,
+    };
+    return this.device.createBindGroup({
+      label: `kinematica-${label}-bg`,
+      layout: pipeline.getBindGroupLayout(0),
+      entries: defs.filter((d) => map[d.binding]).map((d) => ({ binding: d.binding, resource: { buffer: map[d.binding] } })),
+    });
+  }
+
+  // ------------------------------------------------------------ weights
+  _randomizeCreature(dst, base) {
+    const r = this.rng;
+    const sW = 0.35, sB = 0.1;
+    for (let i = 0; i < C.B1_OFFSET; i++) dst[base + C.W1_OFFSET + i] = r.gauss() * sW;
+    for (let i = C.B1_OFFSET; i < C.W2_OFFSET; i++) dst[base + i] = r.gauss() * sB;
+    for (let i = C.W2_OFFSET; i < C.B2_OFFSET; i++) dst[base + i] = r.gauss() * sW;
+    for (let i = C.B2_OFFSET; i < WPC; i++) dst[base + i] = r.gauss() * sB;
+  }
+
+  _initPopulationWeights() {
+    for (let c = 0; c < this.popSize; c++) this._randomizeCreature(this.weights, c * WPC);
+  }
+
+  _uploadAllWeights() {
+    this.device.queue.writeBuffer(this.buffers.brainWeights, 0, this.weights.buffer, this.weights.byteOffset, this.weights.byteLength);
+  }
+
+  getGPUResources() {
+    return { device: this.device, buffers: { ...this.buffers }, blueprint: this.blueprint, terrain: this.terrain, popSize: this.popSize };
+  }
+
+  // ---------------------------------------------------------- simulation
+  resetSimulation(overrides = {}) {
+    if (!this.device || this.destroyed) return;
+    if (overrides.spawnTiltJitter !== undefined) this.spawnTiltJitter = +overrides.spawnTiltJitter;
+    if (overrides.frictionScale !== undefined) this.frictionScale = +overrides.frictionScale;
+    if (overrides.generation !== undefined) this.generation = overrides.generation | 0;
+    if (overrides.seed !== undefined) this.simSeed = overrides.seed >>> 0;
+    else this.simSeed = (Math.imul(this.seed ^ 0x85ebca6b, 0x9e3779b1) + Math.imul(this.generation + 1, 0xc2b2ae35)) >>> 0;
+    this.activePop = Math.max(1, Math.min(this.popSize, (overrides.popSize ?? this.popSize) | 0));
+
+    this.stepCount = 0;
+    packSimParamsLocal({
+      numBodies: this.numBodies,
+      numJoints: this.numJoints,
+      numTerrainSegs: this.numTerrainSegs,
+      substeps: C.SUBSTEPS,
+      dt: C.FIXED_DT,
+      gravity: C.GRAVITY,
+      generation: this.generation,
+      stepIndex: 0,
+      popSize: this.activePop,
+      spawnTiltJitter: this.spawnTiltJitter,
+      frictionScale: this.frictionScale,
+      seed: this.simSeed,
+      stepsPerGen: this.stepsPerGen,
+    }, this._paramsBuf);
+    const q = this.device.queue;
+    q.writeBuffer(this.buffers.simParams, 0, this._paramsBuf);
+
+    const enc = this.device.createCommandEncoder({ label: 'kinematica-reset' });
+    const pass = enc.beginComputePass({ label: 'kinematica-reset-pass' });
+    pass.setPipeline(this.resetPipeline);
+    pass.setBindGroup(0, this.resetBindGroup);
+    pass.dispatchWorkgroups(Math.ceil(this.activePop / WG));
+    pass.end();
+    q.submit([enc.finish()]);
+  }
+
+  /** Dispatch numFrames step passes in ONE command encoder / ONE submit. Zero readbacks. */
+  stepSimulation(numFrames = 1) {
+    if (!this.device || this.destroyed) return;
+    const n = Math.max(0, numFrames | 0);
+    if (!n) return;
+    this._startClock();
+    const groups = Math.ceil(this.activePop / WG);
+    const enc = this.device.createCommandEncoder({ label: 'kinematica-step' });
+    if (this._stepUsesStepIndex) {
+      // Advance params.step_index (byte offset 28) via GPU-side copies between passes.
+      for (let i = 0; i < n; i++) {
+        const idx = (this.stepCount + i) % STEP_INDEX_SEQ_LEN;
+        enc.copyBufferToBuffer(this.stepIndexSeq, idx * 4, this.buffers.simParams, 28, 4);
+        const pass = enc.beginComputePass();
+        pass.setPipeline(this.stepPipeline);
+        pass.setBindGroup(0, this.stepBindGroup);
+        pass.dispatchWorkgroups(groups);
+        pass.end();
+      }
+    } else {
+      const pass = enc.beginComputePass({ label: 'kinematica-step-pass' });
+      pass.setPipeline(this.stepPipeline);
+      pass.setBindGroup(0, this.stepBindGroup);
+      for (let i = 0; i < n; i++) pass.dispatchWorkgroups(groups);
+      pass.end();
+    }
+    this.device.queue.submit([enc.finish()]);
+    this.stepCount += n;
+    this.totalStepsSimulated += n;
+  }
+
+  // ----------------------------------------------------------- readbacks
+  /** Serialize all users of fitnessReadback so mapAsync never overlaps. */
+  _withFitnessLock(fn) {
+    const run = this._fitnessLock.then(fn, fn);
+    this._fitnessLock = run.catch(() => {});
+    return run;
+  }
+
+  /** Copies fitness_states → staging, maps, returns a CPU copy (Float32 + Uint32 views). */
+  async _readFitnessRaw(count) {
+    const bytes = count * C.FITNESS_STATE_BYTES;
+    const enc = this.device.createCommandEncoder({ label: 'kinematica-fitness-readback' });
+    enc.copyBufferToBuffer(this.buffers.fitnessStates, 0, this.fitnessReadback, 0, bytes);
+    this.device.queue.submit([enc.finish()]);
+    await this.fitnessReadback.mapAsync(GPUMapMode.READ, 0, bytes);
+    let copy;
+    try {
+      copy = this.fitnessReadback.getMappedRange(0, bytes).slice(0);
+    } finally {
+      this.fitnessReadback.unmap();
+    }
+    return { f: new Float32Array(copy), u: new Uint32Array(copy) };
+  }
+
+  _analyze(raw, count) {
+    const { f, u } = raw;
+    const fitness = new Float64Array(count);
+    const maxX = new Float32Array(count);
+    let aliveCount = 0, nanCount = 0, leaderX = -Infinity;
+    const aliveMaxX = [];
+    for (let i = 0; i < count; i++) {
+      const mx = f[i * 4], cx = f[i * 4 + 1], up = f[i * 4 + 2], alive = u[i * 4 + 3];
+      const finite = Number.isFinite(mx) && Number.isFinite(up);
+      if (!finite || !Number.isFinite(cx)) nanCount++;
+      maxX[i] = Number.isFinite(mx) ? mx : 0;
+      if (alive && finite) {
+        aliveCount++;
+        fitness[i] = mx + 0.05 * up;
+        aliveMaxX.push(mx);
+        if (Number.isFinite(cx) && cx > leaderX) leaderX = cx;
+      } else {
+        fitness[i] = -1e6;
+      }
+    }
+    const order = new Uint32Array(count);
+    for (let i = 0; i < count; i++) order[i] = i;
+    order.sort((a, b) => fitness[b] - fitness[a]);
+    const championIndex = order[0];
+    const topIndices = Array.from(order.subarray(0, Math.min(10, count)));
+    aliveMaxX.sort((a, b) => a - b);
+    const sortedFit = Array.from(fitness).sort((a, b) => a - b);
+    const bestMaxX = aliveMaxX.length ? aliveMaxX[aliveMaxX.length - 1] : 0;
+    return {
+      fitness, order, maxX,
+      bestFitness: fitness[championIndex],
+      medianFitness: median(sortedFit),
+      bestMaxX,
+      medianMaxX: median(aliveMaxX),
+      championIndex,
+      topIndices,
+      aliveCount,
+      nanCount,
+      leaderX: Number.isFinite(leaderX) ? leaderX : 0,
+    };
+  }
+
+  async readFitnessSummary() {
+    if (!this.device || this.destroyed) return null;
+    return this._withFitnessLock(async () => {
+      const count = this.activePop;
+      const a = this._analyze(await this._readFitnessRaw(count), count);
+      return {
+        bestMaxX: a.bestMaxX,
+        medianMaxX: a.medianMaxX,
+        bestFitness: a.bestFitness,
+        championIndex: a.championIndex,
+        topIndices: a.topIndices,
+        aliveCount: a.aliveCount,
+        nanCount: a.nanCount,
+        leaderX: a.leaderX,
+        perCreatureMaxX: a.maxX,
+      };
+    });
+  }
+
+  /** Tiny 192-byte readback; returns cached ratios if a previous readback is still in flight. */
+  async readChampionJointTelemetry(creatureIndex = 0) {
+    if (!this.device || this.destroyed) return this._lastJointRatios;
+    if (this.readbackInFlight) return this._lastJointRatios;
+    this.readbackInFlight = true;
+    try {
+      const idx = Math.max(0, Math.min(this.popSize - 1, creatureIndex | 0));
+      const bytes = MAX_JOINTS * C.JOINT_TELEMETRY_BYTES;
+      const enc = this.device.createCommandEncoder({ label: 'kinematica-joint-readback' });
+      enc.copyBufferToBuffer(this.buffers.jointTelemetry, idx * bytes, this.jointReadback, 0, bytes);
+      this.device.queue.submit([enc.finish()]);
+      await this.jointReadback.mapAsync(GPUMapMode.READ);
+      let data;
+      try {
+        data = new Float32Array(this.jointReadback.getMappedRange().slice(0));
+      } finally {
+        this.jointReadback.unmap();
+      }
+      const out = new Float32Array(this.numJoints);
+      for (let j = 0; j < this.numJoints; j++) {
+        const v = data[j * 4 + 1];
+        out[j] = Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
+      }
+      this._lastJointRatios = out;
+      return out;
+    } catch (e) {
+      if (!this.destroyed) console.warn('[Kinematica] joint telemetry readback failed:', e);
+      return this._lastJointRatios;
+    } finally {
+      this.readbackInFlight = false;
+    }
+  }
+
+  // ----------------------------------------------------------- evolution
+  _tournament(fitness, count) {
+    const r = this.rng;
+    let best = r.int(count);
+    for (let i = 1; i < this.tournamentK; i++) {
+      const c = r.int(count);
+      if (fitness[c] > fitness[best]) best = c;
+    }
+    return best;
+  }
+
+  _mutateFrom(src, srcBase, dst, dstBase, sigma) {
+    const r = this.rng;
+    for (let i = 0; i < WPC; i++) {
+      let w = src[srcBase + i] + r.gauss() * sigma;
+      dst[dstBase + i] = w > WEIGHT_CLAMP ? WEIGHT_CLAMP : w < -WEIGHT_CLAMP ? -WEIGHT_CLAMP : w;
+    }
+  }
+
+  async evaluateAndEvolve() {
+    if (!this.device || this.destroyed) return null;
+    return this._withFitnessLock(() => this._evaluateAndEvolveLocked());
+  }
+
+  async _evaluateAndEvolveLocked() {
+    // If a trial left champion weights in slot 0, restore the population first.
+    if (this.trialActive) this.restorePopulationWeights();
+
+    const P = this.popSize;
+    const a = this._analyze(await this._readFitnessRaw(P), P);
+    const evaluatedGen = this.generation;
+    const W = this.weights;
+    const champBase = a.championIndex * WPC;
+
+    // All-time best tracking
+    let newAllTime = false;
+    if (a.aliveCount > 0 && a.bestFitness > this.allTimeBestFitness) {
+      this.allTimeBestFitness = a.bestFitness;
+      this.bestEverWeights = W.slice(champBase, champBase + WPC);
+      newAllTime = true;
+    }
+    if (a.aliveCount > 0 && a.bestMaxX > this.allTimeBestMaxX) this.allTimeBestMaxX = a.bestMaxX;
+    if (this.timeToGoalSec === null && a.bestMaxX >= GOAL) this.timeToGoalSec = this.elapsedWallSec;
+
+    // Stagnation tracking (on fitness improvement)
+    const prevBest = this._prevBestFitness ?? -Infinity;
+    if (a.bestFitness > prevBest + 1e-3) this.stagnantGens = 0;
+    else this.stagnantGens++;
+    this._prevBestFitness = Math.max(prevBest, a.bestFitness);
+
+    // ---- build next population into scratch
+    const next = this._scratch;
+    const order = a.order;
+    const fit = a.fitness;
+    const eliteCount = Math.min(P, Math.max(2, Math.floor(P * this.eliteFraction)));
+    let slot = 0;
+    if (this.bestEverWeights) {
+      next.set(this.bestEverWeights, 0);
+      slot = 1;
+    }
+    for (let r = newAllTime ? 1 : 0; slot < eliteCount && r < P; r++, slot++) {
+      const b = order[r] * WPC;
+      next.set(W.subarray(b, b + WPC), slot * WPC);
+    }
+
+    const s = this.currentSigma;
+    const rng = this.rng;
+    const topPool = Math.max(4, Math.min(P, Math.floor(P * 0.08)));
+    const pickEliteParent = () => {
+      let bestRank = rng.int(topPool);
+      for (let t = 1; t < 3; t++) {
+        const cand = rng.int(topPool);
+        if (cand < bestRank) bestRank = cand;
+      }
+      return order[bestRank] * WPC;
+    };
+
+    for (; slot < P; slot++) {
+      const dstBase = slot * WPC;
+      const roll = rng.next();
+      // 30% of offspring branch directly from bestEver/top-4 elites
+      const pa = roll < 0.30 ? (this.bestEverWeights && rng.next() < 0.65 ? -1 : order[rng.int(Math.min(4, P))] * WPC) : pickEliteParent();
+      const srcArr = pa === -1 ? this.bestEverWeights : W;
+      const srcOff = pa === -1 ? 0 : pa;
+
+      if (roll < 0.35) {
+        // Fine hill-climbing (preserves gait coordination & climbs smoothly past 20m+)
+        this._mutateFrom(srcArr, srcOff, next, dstBase, s * 0.32);
+      } else if (roll < 0.70) {
+        // Medium balanced mutation
+        this._mutateFrom(srcArr, srcOff, next, dstBase, s * 0.75);
+      } else if (roll < 0.90) {
+        // Sparse structural mutation (8% of weights with larger step) to jump local optima
+        const sig = s * 2.0;
+        for (let i = 0; i < WPC; i++) {
+          let w = srcArr[srcOff + i];
+          if (rng.next() < 0.08) w += rng.gauss() * sig;
+          next[dstBase + i] = w > WEIGHT_CLAMP ? WEIGHT_CLAMP : w < -WEIGHT_CLAMP ? -WEIGHT_CLAMP : w;
+        }
+      } else {
+        // Blend/crossover between two top elites + fine polish
+        const pb = pickEliteParent();
+        const sig = s * 0.45;
+        for (let i = 0; i < WPC; i++) {
+          const w = (rng.next() < 0.5 ? srcArr[srcOff + i] : W[pb + i]) + rng.gauss() * sig;
+          next[dstBase + i] = w > WEIGHT_CLAMP ? WEIGHT_CLAMP : w < -WEIGHT_CLAMP ? -WEIGHT_CLAMP : w;
+        }
+      }
+    }
+    // swap
+    this._scratch = this.weights;
+    this.weights = next;
+
+    // ---- gentle adaptive sigma (bounded tightly so offspring gaits never collapse)
+    const minSigma = this.baseSigma * 0.6, maxSigma = this.baseSigma * 1.35;
+    if (a.bestMaxX > 22.0) this.currentSigma = Math.max(minSigma, this.currentSigma * 0.98);
+    if (this.stagnantGens >= 6) {
+      this.currentSigma = Math.min(maxSigma, this.currentSigma * 1.08);
+      this.stagnantGens = 0;
+    }
+
+    // ---- upload + reset
+    this._uploadAllWeights();
+    this.generation = evaluatedGen + 1;
+    this.resetSimulation({ spawnTiltJitter: this.spawnTiltJitter, frictionScale: this.frictionScale, popSize: P });
+
+    const stats = {
+      generation: evaluatedGen,
+      nextGeneration: this.generation,
+      bestFitness: a.bestFitness,
+      medianFitness: a.medianFitness,
+      bestMaxX: a.bestMaxX,
+      medianMaxX: a.medianMaxX,
+      championIndex: a.championIndex,
+      topIndices: a.topIndices,
+      aliveCount: a.aliveCount,
+      nanCount: a.nanCount,
+      allTimeBestMaxX: Number.isFinite(this.allTimeBestMaxX) ? this.allTimeBestMaxX : 0,
+      allTimeBestFitness: Number.isFinite(this.allTimeBestFitness) ? this.allTimeBestFitness : 0,
+      timeToGoalSec: this.timeToGoalSec,
+      elapsedWallSec: this.elapsedWallSec,
+      sigma: this.currentSigma,
+      totalStepsSimulated: this.totalStepsSimulated,
+    };
+    this.lastStats = stats;
+    this.history.push({ generation: evaluatedGen, bestMaxX: a.bestMaxX, medianMaxX: a.medianMaxX, bestFitness: a.bestFitness });
+    return stats;
+  }
+
+  // -------------------------------------------------------- trial support
+  /** Put best-ever (or current slot-0) champion weights into slot 0 on GPU; population kept on CPU. */
+  loadChampionIntoSlot0() {
+    if (!this.device || this.destroyed) return false;
+    const champ = this.getChampionWeights();
+    if (!champ) return false;
+    this.device.queue.writeBuffer(this.buffers.brainWeights, 0, champ.buffer, champ.byteOffset, champ.byteLength);
+    this.trialActive = true;
+    return true;
+  }
+
+  /** Restore full population weights (CPU mirror is authoritative) after an Official Trial. */
+  restorePopulationWeights() {
+    if (!this.device || this.destroyed) return;
+    this._uploadAllWeights();
+    this.trialActive = false;
+  }
+
+  resetEvolution(newSeed) {
+    if (newSeed !== undefined && newSeed !== null) this.seed = newSeed >>> 0;
+    this.rng.reseed(this.seed);
+    this.currentSigma = this.baseSigma;
+    this.generation = 0;
+    this.stepCount = 0;
+    this.totalStepsSimulated = 0;
+    this.trialActive = false;
+    this._prevBestFitness = undefined;
+    this._resetEvolutionStats();
+    this._initPopulationWeights();
+    if (this.device && !this.destroyed) {
+      this._uploadAllWeights();
+      this.resetSimulation({ generation: 0, popSize: this.popSize });
+    }
+  }
+
+  getChampionWeights() {
+    if (this.bestEverWeights) return this.bestEverWeights.slice();
+    if (!this.weights.length) return null;
+    return this.weights.slice(0, WPC);
+  }
+
+  getStateSummary() {
+    return {
+      adapterName: this.adapterName,
+      popSize: this.popSize,
+      activePop: this.activePop,
+      stepsPerGen: this.stepsPerGen,
+      seed: this.seed,
+      generation: this.generation,
+      stepCount: this.stepCount,
+      totalStepsSimulated: this.totalStepsSimulated,
+      sigma: this.currentSigma,
+      baseSigma: this.baseSigma,
+      eliteFraction: this.eliteFraction,
+      tournamentK: this.tournamentK,
+      allTimeBestMaxX: Number.isFinite(this.allTimeBestMaxX) ? this.allTimeBestMaxX : 0,
+      allTimeBestFitness: Number.isFinite(this.allTimeBestFitness) ? this.allTimeBestFitness : 0,
+      timeToGoalSec: this.timeToGoalSec,
+      elapsedWallSec: this.elapsedWallSec,
+      hasChampion: !!this.bestEverWeights,
+      trialActive: this.trialActive,
+      spawnTiltJitter: this.spawnTiltJitter,
+      frictionScale: this.frictionScale,
+      numBodies: this.numBodies,
+      numJoints: this.numJoints,
+      numTerrainSegs: this.numTerrainSegs,
+      lastStats: this.lastStats,
+      deviceLost: !!this.deviceLost,
+    };
+  }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.pauseClock();
+    const all = [
+      ...(this.buffers ? Object.values(this.buffers) : []),
+      this.fitnessReadback, this.jointReadback, this.stepIndexSeq,
+    ];
+    for (const b of all) { try { b && b.destroy(); } catch (_) { /* ignore */ } }
+    this.buffers = null;
+    try { this.device && this.device.destroy(); } catch (_) { /* ignore */ }
+    this.device = null;
+  }
+}
+
+
+return { checkWebGPUSupport, KinematicaEngine };
+})(WGSLCore);
+
+// =============================================================================
+// SECTION 3: BENCHMARK HUD & ZERO-COPY WEBGPU VISUALIZER
+// =============================================================================
+const HUDVisualizer = ((WGSLCore) => {
+
+const { SIM_CONSTANTS } = WGSLCore;
+// Project KINEMATICA — File 3: Benchmark HUD & Zero-Copy WebGPU Visualizer
+// Pure browser ES module. Zero external dependencies. Only imports SIM_CONSTANTS.
+// Exports: APP_STYLES, FitnessChart, createUI, WebGPUVisualizer, torqueHeatColor
+
+const GOAL_X = SIM_CONSTANTS.GOAL_DISTANCE ?? 20.0;
+const MAX_BODIES = SIM_CONSTANTS.MAX_BODIES ?? 16;
+const MAX_JOINTS = SIM_CONSTANTS.MAX_JOINTS ?? 12;
+const DEFAULT_POP = SIM_CONSTANTS.POP_SIZE ?? 1024;
+
+// ---------------------------------------------------------------------------
+// 1. APP_STYLES — "Bio-Weird inside a Sterile Lab"
+// ---------------------------------------------------------------------------
+const APP_STYLES = /* css */ `
+.kx-root {
+  --kx-bg: #05080b;
+  --kx-surface: rgba(9, 15, 20, 0.82);
+  --kx-surface-solid: #0a1015;
+  --kx-surface-2: rgba(16, 26, 33, 0.9);
+  --kx-line: rgba(120, 220, 230, 0.14);
+  --kx-line-strong: rgba(120, 220, 230, 0.32);
+  --kx-text: #e3eef1;
+  --kx-text-2: #9fb3ba;
+  --kx-text-3: #62777f;
+  --kx-cyan: #2ee6d6;
+  --kx-cyan-dim: #19b5aa;
+  --kx-amber: #f2a33a;
+  --kx-red: #ff3b30;
+  --kx-green: #3ddc84;
+  --kx-violet: #a78bfa;
+  --kx-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+  --kx-sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --kx-radius: 10px;
+  --sat: env(safe-area-inset-top, 0px);
+  --sab: env(safe-area-inset-bottom, 0px);
+  --sal: env(safe-area-inset-left, 0px);
+  --sar: env(safe-area-inset-right, 0px);
+  position: fixed; inset: 0; overflow: hidden; overscroll-behavior: none;
+  background: var(--kx-bg); color: var(--kx-text);
+  font-family: var(--kx-sans); font-size: 13px; line-height: 1.35;
+  -webkit-font-smoothing: antialiased;
+  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+}
+.kx-root *, .kx-root *::before, .kx-root *::after { box-sizing: border-box; }
+.kx-viewport { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; outline: none; }
+.kx-viewport:active { cursor: grabbing; }
+/* sterile lab chrome: faint grid + corner brackets + vignette over the 3D view */
+.kx-chrome { position: absolute; inset: 0; pointer-events: none;
+  background:
+    radial-gradient(ellipse at 50% 55%, transparent 55%, rgba(0,0,0,0.55) 100%),
+    repeating-linear-gradient(0deg, rgba(46,230,214,0.025) 0 1px, transparent 1px 48px),
+    repeating-linear-gradient(90deg, rgba(46,230,214,0.025) 0 1px, transparent 1px 48px);
+}
+.kx-chrome::before, .kx-chrome::after { content: ""; position: absolute; width: 28px; height: 28px; border-color: var(--kx-line-strong); border-style: solid; }
+.kx-chrome::before { left: 10px; bottom: 10px; border-width: 0 0 1px 1px; }
+.kx-chrome::after { right: 10px; bottom: 10px; border-width: 0 1px 1px 0; }
+
+/* ---------- header ---------- */
+.kx-header { position: absolute; top: 0; left: 0; right: 0; height: calc(52px + var(--sat)); z-index: 6;
+  display: flex; align-items: center; gap: 14px; padding: var(--sat) calc(16px + var(--sar)) 0 calc(16px + var(--sal));
+  background: linear-gradient(180deg, rgba(6,11,15,0.96), rgba(6,11,15,0.78));
+  border-bottom: 1px solid var(--kx-line); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+.kx-brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.kx-logo { width: 26px; height: 26px; flex: none; border-radius: 7px; position: relative;
+  border: 1px solid var(--kx-cyan-dim); box-shadow: 0 0 14px rgba(46,230,214,0.35), inset 0 0 8px rgba(46,230,214,0.25); }
+.kx-logo::before, .kx-logo::after { content: ""; position: absolute; border-radius: 50%; }
+.kx-logo::before { width: 8px; height: 8px; left: 8px; top: 8px; background: var(--kx-cyan); box-shadow: 0 0 10px var(--kx-cyan); }
+.kx-logo::after { width: 18px; height: 2px; left: 3px; top: 12px; border-radius: 2px; background: rgba(46,230,214,0.5); transform: rotate(-35deg); }
+.kx-brand-text { display: flex; flex-direction: column; min-width: 0; }
+.kx-brand-title { font-family: var(--kx-mono); font-weight: 700; letter-spacing: 0.22em; font-size: 13px; white-space: nowrap; }
+.kx-brand-title b { color: var(--kx-cyan); font-weight: 700; }
+.kx-brand-sub { font-family: var(--kx-mono); font-size: 10px; color: var(--kx-text-3); letter-spacing: 0.12em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kx-header-spacer { flex: 1; }
+.kx-status { font-family: var(--kx-mono); font-size: 11px; font-weight: 700; letter-spacing: 0.14em;
+  padding: 5px 11px 5px 24px; border-radius: 999px; position: relative; white-space: nowrap;
+  color: var(--kx-cyan); border: 1px solid rgba(46,230,214,0.45); background: rgba(46,230,214,0.08); }
+.kx-status::before { content: ""; position: absolute; left: 10px; top: 50%; width: 7px; height: 7px; margin-top: -3.5px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
+.kx-root[data-state="training"] .kx-status { color: #9cff6e; border-color: rgba(156,255,110,0.5); background: rgba(156,255,110,0.08); }
+.kx-root[data-state="training"] .kx-status::before { animation: kx-blink 0.9s ease-in-out infinite; }
+.kx-root[data-state="headless"] .kx-status { color: var(--kx-violet); border-color: rgba(167,139,250,0.5); background: rgba(167,139,250,0.1); }
+.kx-root[data-state="headless"] .kx-status::before { animation: kx-blink 0.5s linear infinite; }
+.kx-root[data-state="trial"] .kx-status { color: var(--kx-amber); border-color: rgba(242,163,58,0.55); background: rgba(242,163,58,0.1); }
+.kx-root[data-state="trial"] .kx-status::before { animation: kx-blink 0.7s ease-in-out infinite; }
+.kx-root[data-state="evaluating"] .kx-status { color: #7dd3fc; border-color: rgba(125,211,252,0.5); }
+.kx-root[data-state="offline"] .kx-status { color: var(--kx-red); border-color: rgba(255,59,48,0.55); background: rgba(255,59,48,0.1); }
+@keyframes kx-blink { 0%,100% { opacity: 1; } 50% { opacity: 0.25; } }
+.kx-timer { font-family: var(--kx-mono); font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--kx-text-2); min-width: 74px; text-align: right; }
+.kx-timer.kx-live { color: var(--kx-text); text-shadow: 0 0 12px rgba(46,230,214,0.45); }
+.kx-timer.kx-low { color: var(--kx-amber); }
+.kx-adapter { font-family: var(--kx-mono); font-size: 10px; letter-spacing: 0.08em; color: var(--kx-text-2);
+  padding: 4px 8px; border: 1px solid var(--kx-line); border-radius: 6px; max-width: 220px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kx-adapter::before { content: "GPU "; color: var(--kx-cyan-dim); font-weight: 700; }
+.kx-adapter.kx-bad { color: var(--kx-red); border-color: rgba(255,59,48,0.45); }
+
+/* ---------- panels ---------- */
+.kx-panel { position: absolute; z-index: 4; background: var(--kx-surface); border: 1px solid var(--kx-line);
+  border-radius: var(--kx-radius); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 10px 40px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.03); }
+.kx-telemetry { top: 64px; left: 12px; width: 330px; max-height: calc(100% - 64px - 104px); overflow-y: auto; padding: 12px; scrollbar-width: thin; scrollbar-color: var(--kx-line-strong) transparent; }
+.kx-section + .kx-section { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--kx-line); }
+.kx-section-title { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-family: var(--kx-mono); font-size: 10px; font-weight: 700; letter-spacing: 0.18em; color: var(--kx-text-3); text-transform: uppercase; margin-bottom: 8px; }
+.kx-section-title span:last-child { letter-spacing: 0.06em; font-weight: 500; }
+.kx-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.kx-metric { background: rgba(255,255,255,0.025); border: 1px solid rgba(120,220,230,0.08); border-radius: 7px; padding: 6px 8px; min-width: 0; }
+.kx-metric.kx-wide { grid-column: span 2; }
+.kx-metric-label { font-family: var(--kx-mono); font-size: 9.5px; letter-spacing: 0.12em; color: var(--kx-text-3); text-transform: uppercase; white-space: nowrap; }
+.kx-metric-value { font-family: var(--kx-mono); font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--kx-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kx-metric-value small { font-size: 11px; font-weight: 500; color: var(--kx-text-2); margin-left: 3px; }
+.kx-metric.kx-good { border-color: rgba(61,220,132,0.45); background: rgba(61,220,132,0.08); }
+.kx-metric.kx-good .kx-metric-value { color: var(--kx-green); text-shadow: 0 0 12px rgba(61,220,132,0.4); }
+.kx-metric.kx-warn { border-color: rgba(255,59,48,0.55); background: rgba(255,59,48,0.1); animation: kx-warnpulse 1.2s ease-in-out infinite; }
+.kx-metric.kx-warn .kx-metric-value { color: #ff6b61; }
+@keyframes kx-warnpulse { 0%,100% { box-shadow: 0 0 0 rgba(255,59,48,0); } 50% { box-shadow: 0 0 14px rgba(255,59,48,0.35); } }
+.kx-progress { height: 4px; margin-top: 6px; border-radius: 4px; background: rgba(255,255,255,0.06); overflow: hidden; }
+.kx-progress > i { display: block; height: 100%; width: 0%; border-radius: 4px; background: linear-gradient(90deg, var(--kx-cyan-dim), var(--kx-cyan)); transition: width 0.25s ease; }
+.kx-progress.kx-done > i { background: linear-gradient(90deg, #22a861, var(--kx-green)); box-shadow: 0 0 10px rgba(61,220,132,0.6); }
+
+/* chart */
+.kx-legend { display: flex; gap: 12px; font-family: var(--kx-mono); font-size: 10px; color: var(--kx-text-2); margin-bottom: 6px; flex-wrap: wrap; }
+.kx-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.kx-legend i { display: inline-block; width: 14px; height: 2px; border-radius: 2px; }
+.kx-legend i.kx-dash { height: 0; border-top: 2px dashed var(--kx-green); background: none; }
+.kx-chart-wrap { position: relative; height: 132px; border-radius: 7px; background: rgba(0,0,0,0.25); border: 1px solid rgba(120,220,230,0.08); }
+.kx-chart { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: crosshair; }
+
+/* torque heatmap */
+.kx-heat-legend { height: 8px; border-radius: 4px; background: linear-gradient(90deg, #21dbff 0%, #ffa81f 60%, #ff1a0f 100%); box-shadow: 0 0 10px rgba(255,90,40,0.2); }
+.kx-heat-scale { display: flex; justify-content: space-between; font-family: var(--kx-mono); font-size: 9.5px; color: var(--kx-text-3); margin: 3px 0 8px; }
+.kx-heat-scale span:nth-child(2) { margin-left: 22%; }
+.kx-joints { display: grid; grid-template-columns: 1fr 1fr; gap: 5px 10px; }
+.kx-joint { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 2px 6px; min-width: 0; }
+.kx-joint-name { font-family: var(--kx-mono); font-size: 9.5px; color: var(--kx-text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-transform: uppercase; letter-spacing: 0.05em; }
+.kx-joint-pct { font-family: var(--kx-mono); font-size: 9.5px; font-variant-numeric: tabular-nums; color: var(--kx-text-2); text-align: right; }
+.kx-joint-bar { grid-column: span 2; height: 6px; border-radius: 3px; background: rgba(255,255,255,0.06); overflow: hidden; }
+.kx-joint-bar > i { display: block; height: 100%; width: 0%; border-radius: 3px; background: #21dbff; transition: width 0.12s linear, background-color 0.12s linear; }
+.kx-joint.kx-sat .kx-joint-pct { color: #ff6b61; font-weight: 700; }
+.kx-joint.kx-sat .kx-joint-bar { box-shadow: 0 0 10px rgba(255,40,20,0.55); animation: kx-blink 0.6s ease-in-out infinite; }
+.kx-empty { font-family: var(--kx-mono); font-size: 10px; color: var(--kx-text-3); grid-column: span 2; padding: 4px 0; }
+
+/* ---------- dock ---------- */
+.kx-dock { left: 50%; bottom: 14px; transform: translateX(-50%); display: flex; align-items: center; gap: 8px 12px; padding: 8px 10px; width: max-content; max-width: calc(100% - 24px); flex-wrap: wrap; justify-content: center; }
+.kx-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.kx-group-label { font-family: var(--kx-mono); font-size: 9.5px; letter-spacing: 0.16em; color: var(--kx-text-3); text-transform: uppercase; margin-right: 2px; }
+.kx-divider { width: 1px; align-self: stretch; background: var(--kx-line); }
+.kx-pills { display: inline-flex; padding: 3px; gap: 2px; border-radius: 999px; background: rgba(0,0,0,0.35); border: 1px solid var(--kx-line); }
+.kx-pill { appearance: none; border: 0; background: transparent; color: var(--kx-text-2); font-family: var(--kx-mono); font-size: 11px; font-weight: 600;
+  padding: 6px 11px; border-radius: 999px; cursor: pointer; white-space: nowrap; transition: background 0.15s, color 0.15s; }
+.kx-pill:hover { color: var(--kx-text); background: rgba(255,255,255,0.05); }
+.kx-pill[aria-pressed="true"] { color: #031414; background: var(--kx-cyan); box-shadow: 0 0 14px rgba(46,230,214,0.45); }
+.kx-pill[data-mode="headless"][aria-pressed="true"] { background: var(--kx-violet); box-shadow: 0 0 14px rgba(167,139,250,0.45); }
+.kx-btn { appearance: none; font-family: var(--kx-mono); font-size: 11.5px; font-weight: 700; letter-spacing: 0.04em; white-space: nowrap;
+  padding: 8px 13px; border-radius: 8px; cursor: pointer; color: var(--kx-text); background: var(--kx-surface-2);
+  border: 1px solid var(--kx-line-strong); transition: transform 0.08s, background 0.15s, box-shadow 0.15s, border-color 0.15s, opacity 0.15s; }
+.kx-btn:hover:not(:disabled) { border-color: var(--kx-cyan); box-shadow: 0 0 12px rgba(46,230,214,0.25); }
+.kx-btn:active:not(:disabled) { transform: translateY(1px); }
+.kx-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.kx-btn:focus-visible, .kx-pill:focus-visible { outline: 2px solid var(--kx-cyan); outline-offset: 2px; }
+.kx-btn-primary { color: #031414; background: linear-gradient(180deg, #4ff3e4, #1fc8bb); border-color: #4ff3e4; box-shadow: 0 0 16px rgba(46,230,214,0.35); }
+.kx-btn-primary:hover:not(:disabled) { box-shadow: 0 0 22px rgba(46,230,214,0.6); }
+.kx-btn-danger { color: #ff8a82; border-color: rgba(255,59,48,0.5); background: rgba(255,59,48,0.08); }
+.kx-btn-danger:hover:not(:disabled) { border-color: var(--kx-red); box-shadow: 0 0 14px rgba(255,59,48,0.4); }
+.kx-btn-trial { color: #1a0f00; background: linear-gradient(180deg, #ffc46b, #f2a33a); border-color: #ffc46b; box-shadow: 0 0 16px rgba(242,163,58,0.3); }
+.kx-btn-trial:hover:not(:disabled) { box-shadow: 0 0 22px rgba(242,163,58,0.55); }
+.kx-btn-ghost { background: transparent; }
+.kx-btn[aria-pressed="true"] { color: var(--kx-cyan); border-color: var(--kx-cyan); background: rgba(46,230,214,0.1); }
+
+.kx-hint { position: absolute; z-index: 3; left: 50%; top: 62px; transform: translateX(-50%); white-space: nowrap; font-family: var(--kx-mono); font-size: 10.5px; color: var(--kx-text-3);
+  padding: 5px 9px; border-radius: 6px; background: rgba(0,0,0,0.35); border: 1px solid rgba(120,220,230,0.08); pointer-events: none; }
+
+/* ---------- official trial overlay ---------- */
+.kx-trial { top: 64px; right: 12px; width: 360px; padding: 12px; display: none; }
+.kx-trial.kx-visible { display: block; animation: kx-in 0.22s ease-out; }
+@keyframes kx-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+.kx-trial-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.kx-trial-head-actions { display: flex; align-items: center; gap: 6px; }
+.kx-ff-btn { appearance: none; font-family: var(--kx-mono); font-size: 10.5px; font-weight: 800; letter-spacing: 0.08em;
+  padding: 4px 9px; border-radius: 6px; cursor: pointer;
+  color: var(--kx-amber); background: rgba(242,163,58,0.12); border: 1px solid rgba(242,163,58,0.45);
+  transition: background 0.15s, color 0.15s, box-shadow 0.15s; }
+.kx-ff-btn:hover { background: rgba(242,163,58,0.22); }
+.kx-ff-btn[aria-pressed="true"] { color: #1a0f00; background: var(--kx-amber); border-color: #ffc46b; box-shadow: 0 0 14px rgba(242,163,58,0.5); }
+.kx-btn-hidden { display: none !important; }
+.kx-follow-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 5px; background: var(--kx-text-3); vertical-align: middle; }
+.kx-btn[aria-pressed="true"] .kx-follow-dot { background: var(--kx-cyan); box-shadow: 0 0 8px var(--kx-cyan); }
+
+/* ---------- reset confirmation modal ---------- */
+.kx-modal { position: fixed; inset: 0; z-index: 25; display: none; align-items: center; justify-content: center; padding: 16px;
+  background: rgba(2, 6, 9, 0.72); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+.kx-modal.kx-visible { display: flex; animation: kx-in 0.16s ease-out; }
+.kx-modal-card { max-width: 380px; width: 100%; padding: 18px 20px; border-radius: 14px;
+  background: #0b1319; border: 1px solid var(--kx-line-strong);
+  box-shadow: 0 18px 60px rgba(0,0,0,0.65), inset 0 1px 0 rgba(255,255,255,0.04); }
+.kx-modal-title { font-family: var(--kx-mono); font-size: 13px; font-weight: 800; letter-spacing: 0.14em; color: var(--kx-text); margin-bottom: 8px; }
+.kx-modal-body { font-size: 12.5px; color: var(--kx-text-2); line-height: 1.45; margin-bottom: 16px; }
+.kx-modal-body b { color: var(--kx-cyan); font-family: var(--kx-mono); }
+.kx-modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.kx-modal-actions .kx-btn { min-height: 38px; padding: 8px 14px; }
+.kx-btn-danger-solid { color: #fff; background: linear-gradient(180deg, #ff544a, #cc251c); border-color: #ff6961; box-shadow: 0 0 16px rgba(255,59,48,0.35); }
+.kx-btn-danger-solid:hover:not(:disabled) { box-shadow: 0 0 22px rgba(255,59,48,0.55); }
+.kx-trial-title { font-family: var(--kx-mono); font-weight: 700; letter-spacing: 0.16em; font-size: 12px; color: var(--kx-amber); }
+.kx-trial-sub { font-family: var(--kx-mono); font-size: 10px; color: var(--kx-text-3); margin-bottom: 10px; }
+.kx-close { appearance: none; border: 1px solid var(--kx-line); background: transparent; color: var(--kx-text-2); border-radius: 6px; width: 24px; height: 24px; cursor: pointer; font-size: 14px; line-height: 1; }
+.kx-close:hover { color: var(--kx-text); border-color: var(--kx-line-strong); }
+.kx-runs { display: flex; flex-direction: column; gap: 5px; }
+.kx-run { display: grid; grid-template-columns: 44px 1fr 66px 52px; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 7px;
+  background: rgba(255,255,255,0.025); border: 1px solid rgba(120,220,230,0.08); font-family: var(--kx-mono); font-size: 11px; }
+.kx-run-name { font-weight: 700; color: var(--kx-text-2); }
+.kx-run-jitter { color: var(--kx-text-3); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kx-run-dist { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
+.kx-run-bar { grid-column: 1 / -1; height: 3px; border-radius: 2px; background: rgba(255,255,255,0.06); overflow: hidden; }
+.kx-run-bar > i { display: block; height: 100%; width: 0%; background: var(--kx-cyan-dim); transition: width 0.15s linear; }
+.kx-badge { text-align: center; font-size: 9.5px; font-weight: 800; letter-spacing: 0.1em; padding: 3px 0; border-radius: 5px; color: var(--kx-text-3); border: 1px solid var(--kx-line); }
+.kx-run[data-status="running"] { border-color: rgba(242,163,58,0.5); background: rgba(242,163,58,0.07); }
+.kx-run[data-status="running"] .kx-badge { color: var(--kx-amber); border-color: rgba(242,163,58,0.5); animation: kx-blink 0.8s ease-in-out infinite; }
+.kx-run[data-status="running"] .kx-run-bar > i { background: var(--kx-amber); }
+.kx-run[data-status="pass"] .kx-badge { color: #04170c; background: var(--kx-green); border-color: var(--kx-green); }
+.kx-run[data-status="pass"] .kx-run-dist { color: var(--kx-green); }
+.kx-run[data-status="pass"] .kx-run-bar > i { background: var(--kx-green); }
+.kx-run[data-status="fail"] .kx-badge { color: #fff; background: #c4271e; border-color: #ff3b30; }
+.kx-run[data-status="fail"] .kx-run-dist { color: #ff6b61; }
+.kx-run[data-status="fail"] .kx-run-bar > i { background: #c4271e; }
+.kx-verdict { margin-top: 10px; padding: 10px; border-radius: 8px; text-align: center; font-family: var(--kx-mono); font-weight: 800; letter-spacing: 0.1em; font-size: 12px;
+  color: var(--kx-text-2); border: 1px dashed var(--kx-line-strong); }
+.kx-verdict.kx-pass { color: #04170c; background: linear-gradient(180deg, #6ef0a6, var(--kx-green)); border: 1px solid #6ef0a6; box-shadow: 0 0 24px rgba(61,220,132,0.45); }
+.kx-verdict.kx-fail { color: #fff; background: linear-gradient(180deg, #e0372d, #a31d15); border: 1px solid #ff5a50; box-shadow: 0 0 24px rgba(255,59,48,0.4); }
+
+/* ---------- WebGPU error banner ---------- */
+.kx-error { position: absolute; z-index: 20; inset: 0; display: none; align-items: center; justify-content: center; padding: 16px;
+  background: radial-gradient(ellipse at center, rgba(40,6,6,0.75), rgba(3,5,7,0.94)); }
+.kx-error.kx-visible { display: flex; }
+.kx-error-card { max-width: 560px; width: 100%; padding: 22px 24px; border-radius: 12px; background: #120a0b; border: 1px solid rgba(255,59,48,0.6);
+  box-shadow: 0 0 0 1px rgba(255,59,48,0.15), 0 0 40px rgba(255,59,48,0.25); user-select: text; }
+.kx-error-title { font-family: var(--kx-mono); font-weight: 800; letter-spacing: 0.14em; color: #ff6b61; font-size: 14px; margin-bottom: 8px; }
+.kx-error-msg { font-family: var(--kx-mono); font-size: 12px; color: #ffd2ce; background: rgba(255,59,48,0.08); border-radius: 6px; padding: 8px 10px; margin-bottom: 12px; word-break: break-word; }
+.kx-error ul { margin: 0; padding-left: 18px; color: var(--kx-text-2); font-size: 12.5px; }
+.kx-error li { margin: 4px 0; }
+.kx-error code { font-family: var(--kx-mono); font-size: 11.5px; color: var(--kx-text); background: rgba(255,255,255,0.06); padding: 1px 5px; border-radius: 4px; }
+
+/* ---------- mobile mini telemetry strip & drawer chrome ---------- */
+.kx-mobile-strip { display: none; position: absolute; z-index: 5;
+  top: calc(54px + var(--sat)); left: calc(10px + var(--sal)); right: calc(10px + var(--sar));
+  align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;
+  background: var(--kx-surface); border: 1px solid var(--kx-line); border-radius: 10px;
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 6px 24px rgba(0,0,0,0.4); }
+.kx-strip-items { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+.kx-strip-item { display: flex; flex-direction: column; min-width: 0; }
+.kx-strip-item span { font-family: var(--kx-mono); font-size: 8.5px; letter-spacing: 0.12em; color: var(--kx-text-3); text-transform: uppercase; line-height: 1.1; }
+.kx-strip-item b { font-family: var(--kx-mono); font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--kx-text); white-space: nowrap; }
+.kx-strip-item.kx-good b { color: var(--kx-green); text-shadow: 0 0 10px rgba(61,220,132,0.4); }
+.kx-drawer-toggle { appearance: none; flex: none; display: inline-flex; align-items: center; gap: 5px;
+  font-family: var(--kx-mono); font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+  padding: 7px 10px; min-height: 32px; border-radius: 8px; cursor: pointer;
+  color: var(--kx-cyan); background: rgba(46,230,214,0.1); border: 1px solid rgba(46,230,214,0.4); }
+.kx-drawer-toggle[aria-expanded="true"] { color: #031414; background: var(--kx-cyan); border-color: var(--kx-cyan); }
+.kx-drawer-head { display: none; align-items: center; justify-content: space-between; padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--kx-line); }
+.kx-drawer-grab { width: 38px; height: 4px; border-radius: 4px; background: var(--kx-line-strong); margin: 0 auto 8px; display: none; }
+.kx-drawer-title { font-family: var(--kx-mono); font-size: 11px; font-weight: 700; letter-spacing: 0.16em; color: var(--kx-cyan); text-transform: uppercase; }
+.kx-backdrop { display: none; position: absolute; inset: 0; z-index: 10; background: rgba(2, 6, 9, 0.58); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); }
+.kx-backdrop.kx-visible { display: block; }
+.kx-btn-short { display: none; }
+
+/* ---------- responsive ---------- */
+@media (max-width: 1500px) {
+  .kx-divider { display: none; }
+}
+@media (max-width: 900px) {
+  .kx-hint { display: none; }
+  .kx-adapter { display: none; }
+}
+@media (max-width: 860px), (max-height: 500px) {
+  .kx-header { height: calc(46px + var(--sat)); gap: 8px; padding: var(--sat) calc(12px + var(--sar)) 0 calc(12px + var(--sal)); }
+  .kx-logo { width: 22px; height: 22px; border-radius: 6px; }
+  .kx-logo::before { width: 6px; height: 6px; left: 7px; top: 7px; }
+  .kx-logo::after { width: 14px; left: 3px; top: 10px; }
+  .kx-brand-sub { display: none; }
+  .kx-brand-title { letter-spacing: 0.14em; font-size: 11.5px; }
+  .kx-status { font-size: 9.5px; letter-spacing: 0.1em; padding: 4px 9px 4px 20px; }
+  .kx-status::before { left: 8px; width: 6px; height: 6px; margin-top: -3px; }
+  .kx-timer { font-size: 14px; min-width: 48px; }
+  .kx-adapter { display: none; }
+  .kx-hint { display: none; }
+  .kx-chrome::before, .kx-chrome::after { display: none; }
+
+  .kx-mobile-strip { display: flex; }
+
+  /* Telemetry panel turns into a slide-up bottom sheet drawer */
+  .kx-telemetry {
+    position: fixed;
+    top: auto;
+    left: calc(8px + var(--sal));
+    right: calc(8px + var(--sar));
+    bottom: calc(8px + var(--sab));
+    width: auto;
+    max-height: 76dvh;
+    z-index: 12;
+    padding: 10px 12px 14px;
+    border-radius: 16px;
+    background: rgba(8, 14, 19, 0.96);
+    border-color: var(--kx-line-strong);
+    transform: translateY(120%);
+    opacity: 0;
+    pointer-events: none;
+    transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+  }
+  .kx-telemetry.kx-drawer-open {
+    transform: translateY(0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .kx-drawer-grab { display: block; }
+  .kx-drawer-head { display: flex; }
+  .kx-telemetry .kx-chart-wrap { height: 148px; }
+
+  /* Thumb-friendly mobile dock */
+  .kx-dock {
+    left: calc(10px + var(--sal));
+    right: calc(10px + var(--sar));
+    bottom: calc(10px + var(--sab));
+    transform: none;
+    width: auto;
+    max-width: none;
+    padding: 8px;
+    gap: 7px;
+    border-radius: 14px;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .kx-divider, .kx-group-label { display: none; }
+  .kx-group { width: 100%; justify-content: space-between; gap: 6px; flex-wrap: nowrap; }
+  .kx-pills { width: 100%; display: grid; grid-template-columns: repeat(4, 1fr); padding: 3px; gap: 3px; }
+  .kx-pill { padding: 8px 4px; font-size: 10.5px; text-align: center; min-height: 34px; }
+  .kx-btn { padding: 10px 8px; font-size: 11px; min-height: 42px; flex: 1 1 0; text-align: center; border-radius: 10px; }
+  .kx-btn-full { display: none; }
+  .kx-btn-short { display: inline; }
+  .kx-btn-util { flex: 0.78 1 0; padding: 10px 6px; font-size: 10.5px; }
+
+  /* Compact Official Trial card above bottom dock */
+  .kx-trial {
+    top: calc(102px + var(--sat));
+    bottom: auto;
+    left: calc(10px + var(--sal));
+    right: calc(10px + var(--sar));
+    width: auto;
+    max-height: calc(100dvh - 250px - var(--sat) - var(--sab));
+    overflow-y: auto;
+    padding: 10px;
+    z-index: 7;
+  }
+  .kx-run { grid-template-columns: 38px 1fr 58px 46px; gap: 5px; padding: 5px 6px; font-size: 10px; }
+  .kx-run-jitter { font-size: 9px; }
+  .kx-verdict { padding: 8px; font-size: 11px; }
+}
+
+/* iPhone landscape compact optimization */
+@media (max-height: 500px) and (min-width: 560px) {
+  .kx-header { height: calc(40px + var(--sat)); }
+  .kx-mobile-strip { top: calc(46px + var(--sat)); right: auto; width: auto; min-width: 280px; }
+  .kx-telemetry { left: calc(10px + var(--sal)); right: auto; width: min(360px, 52vw); max-height: calc(100dvh - 54px - var(--sat) - var(--sab)); }
+  .kx-dock { flex-direction: row; align-items: center; padding: 6px 8px; gap: 6px; bottom: calc(6px + var(--sab)); }
+  .kx-dock .kx-group { width: auto; }
+  .kx-pills { width: auto; display: inline-flex; }
+  .kx-pill { padding: 6px 8px; min-height: 32px; }
+  .kx-btn { padding: 7px 10px; min-height: 36px; flex: 0 0 auto; }
+  .kx-btn-util { flex: 0 0 auto; padding: 7px 9px; }
+  .kx-trial { left: auto; right: calc(10px + var(--sar)); top: calc(46px + var(--sat)); width: 320px; max-height: calc(100dvh - 115px - var(--sat) - var(--sab)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kx-root *, .kx-root *::before, .kx-root *::after { animation: none !important; transition: none !important; }
+}
+`;
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+const HEAT_STOPS = [
+  [0.0, [0x21, 0xdb, 0xff]],
+  [0.65, [0xff, 0xa8, 0x1f]],
+  [1.0, [0xff, 0x1a, 0x0f]],
+];
+
+/** Cyan (0) -> amber (0.65) -> crimson (1). Returns CSS rgb() string. */
+function torqueHeatColor(r) {
+  const t = Math.min(1, Math.max(0, Number.isFinite(r) ? r : 0));
+  let a = HEAT_STOPS[0], b = HEAT_STOPS[1];
+  if (t > HEAT_STOPS[1][0]) { a = HEAT_STOPS[1]; b = HEAT_STOPS[2]; }
+  const k = (t - a[0]) / (b[0] - a[0]);
+  const c = a[1].map((v, i) => Math.round(v + (b[1][i] - v) * k));
+  return `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
+}
+
+function el(tag, className, text) {
+  const e = document.createElement(tag);
+  if (className) e.className = className;
+  if (text != null) e.textContent = text;
+  return e;
+}
+const fin = (v) => typeof v === 'number' && Number.isFinite(v);
+function fmtNum(v, digits = 2, fallback = '—') { return fin(v) ? v.toFixed(digits) : fallback; }
+function fmtCompact(v) {
+  if (!fin(v)) return '—';
+  const a = Math.abs(v);
+  if (a >= 1e9) return (v / 1e9).toFixed(2) + 'G';
+  if (a >= 1e6) return (v / 1e6).toFixed(2) + 'M';
+  if (a >= 1e4) return (v / 1e3).toFixed(1) + 'k';
+  return Math.round(v).toString();
+}
+function fmtClock(sec) {
+  if (!fin(sec) || sec < 0) return '—';
+  const m = Math.floor(sec / 60);
+  const s = sec - m * 60;
+  return `${String(m).padStart(2, '0')}:${s.toFixed(1).padStart(4, '0')}`;
+}
+
+// ---------------------------------------------------------------------------
+// 2. FitnessChart — crisp DPR-aware 2D canvas chart
+// ---------------------------------------------------------------------------
+class FitnessChart {
+  constructor(canvas, opts = {}) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.goal = opts.goal ?? GOAL_X;
+    this.minYMax = opts.minYMax ?? 22;
+    this.maxPoints = opts.maxPoints ?? 4000;
+    this.colors = {
+      best: '#19b5aa', bestGlow: '#2ee6d6', median: '#d98a24', goal: '#3ddc84',
+      grid: 'rgba(120, 220, 230, 0.08)', axis: 'rgba(120, 220, 230, 0.22)',
+      text: '#9fb3ba', textDim: '#62777f', ink: '#e3eef1', surface: '#0a1015',
+      ...(opts.colors || {}),
+    };
+    this.data = [];
+    this.hoverX = null;
+    this._raf = 0;
+    this._w = 0; this._h = 0; this._dpr = 1;
+    this._onMove = (e) => { const r = this.canvas.getBoundingClientRect(); this.hoverX = e.clientX - r.left; this._schedule(); };
+    this._onLeave = () => { this.hoverX = null; this._schedule(); };
+    canvas.addEventListener('pointermove', this._onMove);
+    canvas.addEventListener('pointerleave', this._onLeave);
+    if (typeof ResizeObserver !== 'undefined') {
+      this._ro = new ResizeObserver(() => this._schedule());
+      this._ro.observe(canvas);
+    }
+    this._schedule();
+  }
+
+  /** Append or replace (same generation) one point: { generation, bestMaxX, medianMaxX }. */
+  push(p) {
+    if (!p || !fin(p.generation)) return;
+    const pt = { generation: p.generation, best: fin(p.bestMaxX) ? p.bestMaxX : (fin(p.best) ? p.best : NaN), median: fin(p.medianMaxX) ? p.medianMaxX : (fin(p.median) ? p.median : NaN) };
+    const last = this.data[this.data.length - 1];
+    if (last && last.generation === pt.generation) this.data[this.data.length - 1] = pt;
+    else if (last && pt.generation < last.generation) { this.data = this.data.filter((d) => d.generation < pt.generation); this.data.push(pt); }
+    else this.data.push(pt);
+    if (this.data.length > this.maxPoints) this.data.splice(0, this.data.length - this.maxPoints);
+    this._schedule();
+  }
+
+  setData(history) {
+    this.data = [];
+    for (const p of history || []) this.push(p);
+    this._schedule();
+  }
+
+  clear() { this.data = []; this._schedule(); }
+
+  get lastGeneration() { return this.data.length ? this.data[this.data.length - 1].generation : -1; }
+
+  resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const w = Math.max(1, this.canvas.clientWidth), h = Math.max(1, this.canvas.clientHeight);
+    if (w !== this._w || h !== this._h || dpr !== this._dpr) {
+      this._w = w; this._h = h; this._dpr = dpr;
+      this.canvas.width = Math.round(w * dpr);
+      this.canvas.height = Math.round(h * dpr);
+      return true;
+    }
+    return false;
+  }
+
+  _schedule() {
+    if (this._raf) return;
+    this._raf = requestAnimationFrame(() => { this._raf = 0; this.draw(); });
+  }
+
+  draw() {
+    this.resize();
+    const { ctx, colors: C } = this;
+    const W = this._w, H = this._h;
+    ctx.setTransform(this._dpr, 0, 0, this._dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    const padL = 34, padR = 10, padT = 10, padB = 20;
+    const pw = Math.max(10, W - padL - padR), ph = Math.max(10, H - padT - padB);
+    const data = this.data;
+
+    let maxV = 0;
+    for (const d of data) { if (fin(d.best)) maxV = Math.max(maxV, d.best); if (fin(d.median)) maxV = Math.max(maxV, d.median); }
+    const step = maxV * 1.1 <= 30 ? 5 : maxV * 1.1 <= 60 ? 10 : 20;
+    const yMax = Math.max(this.minYMax, Math.ceil((maxV * 1.1) / step) * step);
+    const g0 = data.length ? data[0].generation : 0;
+    const g1 = Math.max(data.length ? data[data.length - 1].generation : 0, g0 + 5);
+    const X = (g) => padL + ((g - g0) / (g1 - g0)) * pw;
+    const Y = (v) => padT + ph - (Math.min(Math.max(v, 0), yMax) / yMax) * ph;
+
+    ctx.font = '9.5px ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+    ctx.textBaseline = 'middle';
+    // grid + y labels
+    ctx.lineWidth = 1;
+    for (let v = 0; v <= yMax + 1e-6; v += step) {
+      const y = Math.round(Y(v)) + 0.5;
+      ctx.strokeStyle = v === 0 ? C.axis : C.grid;
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
+      ctx.fillStyle = C.textDim; ctx.textAlign = 'right';
+      ctx.fillText(`${v}m`, padL - 5, y);
+    }
+    // x labels
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    const span = g1 - g0;
+    const xStepRaw = span / 5;
+    const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1, xStepRaw))));
+    const xStep = Math.max(1, [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= xStepRaw) || 10 * mag);
+    for (let g = Math.ceil(g0 / xStep) * xStep; g <= g1; g += xStep) {
+      ctx.fillStyle = C.textDim;
+      ctx.fillText(`G${g}`, X(g), padT + ph + 5);
+    }
+
+    // goal line (dashed emerald)
+    const gy = Math.round(Y(this.goal)) + 0.5;
+    ctx.save();
+    ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5; ctx.strokeStyle = C.goal;
+    ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(padL + pw, gy); ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = C.goal; ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+    ctx.fillText(`${this.goal}m GOAL`, padL + 4, gy - 2);
+
+    if (!data.length) {
+      ctx.fillStyle = C.textDim; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('Awaiting generation data…', padL + pw / 2, padT + ph * 0.62);
+      return;
+    }
+
+    const pts = (key) => data.filter((d) => fin(d[key])).map((d) => [X(d.generation), Y(d[key])]);
+    const best = pts('best'), med = pts('median');
+    const line = (arr) => { ctx.beginPath(); arr.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); };
+
+    // best: filled area + stroke
+    if (best.length) {
+      const grad = ctx.createLinearGradient(0, padT, 0, padT + ph);
+      grad.addColorStop(0, 'rgba(46, 230, 214, 0.32)');
+      grad.addColorStop(1, 'rgba(46, 230, 214, 0.02)');
+      line(best);
+      ctx.lineTo(best[best.length - 1][0], padT + ph); ctx.lineTo(best[0][0], padT + ph); ctx.closePath();
+      ctx.fillStyle = grad; ctx.fill();
+    }
+    ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    if (med.length) { line(med); ctx.strokeStyle = C.median; ctx.lineWidth = 1.5; ctx.stroke(); }
+    if (best.length) {
+      line(best); ctx.strokeStyle = C.best; ctx.lineWidth = 2;
+      ctx.shadowColor = C.bestGlow; ctx.shadowBlur = 6; ctx.stroke(); ctx.shadowBlur = 0;
+      const [lx, ly] = best[best.length - 1];
+      ctx.beginPath(); ctx.arc(lx, ly, 4, 0, Math.PI * 2); ctx.fillStyle = C.surface; ctx.fill();
+      ctx.lineWidth = 2; ctx.strokeStyle = C.bestGlow; ctx.stroke();
+      const lastBest = data[data.length - 1].best;
+      if (fin(lastBest) && this.hoverX == null) {
+        ctx.fillStyle = C.ink; ctx.textAlign = lx > padL + pw - 50 ? 'right' : 'left'; ctx.textBaseline = 'bottom';
+        ctx.fillText(`${lastBest.toFixed(2)}m`, lx + (ctx.textAlign === 'right' ? -6 : 6), ly - 4);
+      }
+    }
+
+    // hover crosshair + tooltip
+    if (this.hoverX != null && this.hoverX >= padL - 4 && this.hoverX <= padL + pw + 4) {
+      let nearest = data[0], bestDist = Infinity;
+      for (const d of data) { const dd = Math.abs(X(d.generation) - this.hoverX); if (dd < bestDist) { bestDist = dd; nearest = d; } }
+      const hx = Math.round(X(nearest.generation)) + 0.5;
+      ctx.strokeStyle = C.axis; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, padT + ph); ctx.stroke();
+      const dots = [[nearest.best, C.bestGlow], [nearest.median, C.median]];
+      for (const [v, c] of dots) if (fin(v)) { ctx.beginPath(); ctx.arc(hx, Y(v), 4, 0, Math.PI * 2); ctx.fillStyle = C.surface; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = c; ctx.stroke(); }
+      const lines = [`Gen ${nearest.generation}`, `best   ${fmtNum(nearest.best)}m`, `median ${fmtNum(nearest.median)}m`];
+      const tw = Math.max(...lines.map((s) => ctx.measureText(s).width)) + 22, th = lines.length * 13 + 8;
+      let tx = hx + 8; if (tx + tw > W - 2) tx = hx - 8 - tw;
+      const ty = padT + 2;
+      ctx.fillStyle = 'rgba(5, 8, 11, 0.92)'; ctx.strokeStyle = C.axis;
+      ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(tx, ty, tw, th, 5); else ctx.rect(tx, ty, tw, th); ctx.fill(); ctx.stroke();
+      ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+      lines.forEach((s, i) => {
+        const yy = ty + 5 + i * 13;
+        if (i > 0) { ctx.fillStyle = i === 1 ? C.bestGlow : C.median; ctx.fillRect(tx + 7, yy + 4, 6, 2); }
+        ctx.fillStyle = i === 0 ? C.text : C.ink;
+        ctx.fillText(s, tx + (i ? 17 : 7), yy);
+      });
+    }
+  }
+
+  destroy() {
+    if (this._raf) cancelAnimationFrame(this._raf);
+    this._ro?.disconnect();
+    this.canvas.removeEventListener('pointermove', this._onMove);
+    this.canvas.removeEventListener('pointerleave', this._onLeave);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. createUI — full Milestone 0 + 1 HUD
+// ---------------------------------------------------------------------------
+const STATE_LABELS = {
+  idle: 'IDLE', training: 'TRAINING BURST', headless: 'HEADLESS BENCHMARK', trial: 'OFFICIAL TRIAL',
+  evaluating: 'EVALUATING', offline: 'WEBGPU OFFLINE',
+};
+const VIEW_MODES = [
+  ['swarm', 'All Swarm', 'Swarm'],
+  ['top10', 'Top 10', 'Top 10'],
+  ['champion', 'Champion Only', 'Champ'],
+  ['headless', 'Headless Fast', 'Fast'],
+];
+
+function createUI(containerEl) {
+  const host = containerEl || document.body;
+  if (!document.getElementById('kx-app-styles')) {
+    const style = document.createElement('style');
+    style.id = 'kx-app-styles';
+    style.textContent = APP_STYLES;
+    document.head.appendChild(style);
+  }
+
+  const root = el('div', 'kx-root');
+  root.dataset.state = 'idle';
+
+  // viewport
+  const canvas = el('canvas', 'kx-viewport');
+  canvas.setAttribute('aria-label', 'KINEMATICA 3D training chamber');
+  canvas.tabIndex = 0;
+  const chrome = el('div', 'kx-chrome');
+  const hint = el('div', 'kx-hint', 'Drag to orbit/pan • Scroll to zoom • Click Follow Leader');
+
+  // header
+  const header = el('header', 'kx-header');
+  const brand = el('div', 'kx-brand');
+  brand.append(el('div', 'kx-logo'));
+  const brandText = el('div', 'kx-brand-text');
+  const brandTitle = el('div', 'kx-brand-title');
+  brandTitle.innerHTML = 'PROJECT <b>KINEMATICA</b>';
+  brandText.append(brandTitle, el('div', 'kx-brand-sub', 'CHAMBER 01 · THE RUNWAY · 20M GATE'));
+  brand.append(brandText);
+  const statusPill = el('div', 'kx-status', 'IDLE');
+  statusPill.setAttribute('role', 'status');
+  const timer = el('div', 'kx-timer', '--.-s');
+  timer.title = 'Burst countdown';
+  const adapterBadge = el('div', 'kx-adapter', 'detecting…');
+  header.append(brand, el('div', 'kx-header-spacer'), statusPill, timer, adapterBadge);
+
+  // mobile mini telemetry strip (visible on <= 860px / landscape phones)
+  const mobileStrip = el('div', 'kx-mobile-strip');
+  const stripItems = el('div', 'kx-strip-items');
+  const mkStripItem = (label, val) => {
+    const item = el('div', 'kx-strip-item');
+    const b = el('b', null, val);
+    item.append(el('span', null, label), b);
+    stripItems.append(item);
+    return { item, b };
+  };
+  const stripGen = mkStripItem('GEN', '0');
+  const stripBest = mkStripItem('BEST X', '0.0m');
+  const stripFps = mkStripItem('FPS', '60');
+  const drawerToggleBtn = el('button', 'kx-drawer-toggle', 'Stats ▲');
+  drawerToggleBtn.type = 'button';
+  drawerToggleBtn.setAttribute('aria-expanded', 'false');
+  drawerToggleBtn.title = 'Open Telemetry, Fitness Curve & Torque Heatmap';
+  mobileStrip.append(stripItems, drawerToggleBtn);
+
+  const drawerBackdrop = el('div', 'kx-backdrop');
+
+  // telemetry panel (docked left on desktop; slide-up bottom sheet drawer on mobile)
+  const panel = el('aside', 'kx-panel kx-telemetry');
+  const drawerGrab = el('div', 'kx-drawer-grab');
+  const drawerHead = el('div', 'kx-drawer-head');
+  const drawerCloseBtn = el('button', 'kx-close', '×');
+  drawerCloseBtn.type = 'button';
+  drawerCloseBtn.title = 'Close telemetry drawer';
+  drawerHead.append(el('div', 'kx-drawer-title', 'Telemetry & Diagnostics'), drawerCloseBtn);
+  panel.append(drawerGrab, drawerHead);
+  const sec1 = el('section', 'kx-section');
+  const t1 = el('div', 'kx-section-title'); t1.append(el('span', null, 'Benchmark & Telemetry'), el('span', null, 'M0'));
+  const metrics = el('div', 'kx-metrics');
+  const readouts = {};
+  const metricCards = {};
+  const addMetric = (key, label, wide = false) => {
+    const card = el('div', 'kx-metric' + (wide ? ' kx-wide' : ''));
+    const v = el('div', 'kx-metric-value', '—');
+    card.append(el('div', 'kx-metric-label', label), v);
+    metrics.append(card);
+    readouts[key] = v; metricCards[key] = card;
+    return card;
+  };
+  addMetric('fps', 'FPS');
+  addMetric('stepsPerSec', 'Sim Steps/s');
+  addMetric('simSpeed', 'Sim Speed');
+  addMetric('generation', 'Generation');
+  addMetric('wallTime', 'Wall Time');
+  addMetric('timeToGoal', `Time to ${GOAL_X}m`);
+  const bestCard = addMetric('best', 'Best Max X / All-Time', true);
+  const bestProgress = el('div', 'kx-progress'); const bestProgressFill = el('i'); bestProgress.append(bestProgressFill);
+  bestCard.append(bestProgress);
+  addMetric('median', 'Median Max X');
+  addMetric('alive', 'Alive / NaN');
+  addMetric('frameMs', 'Frame Time');
+  addMetric('genMs', 'Gen Time');
+  sec1.append(t1, metrics);
+
+  const sec2 = el('section', 'kx-section');
+  const t2 = el('div', 'kx-section-title'); t2.append(el('span', null, 'Fitness Curve'), el('span', null, 'max X per gen'));
+  const legend = el('div', 'kx-legend');
+  legend.innerHTML = '<span><i style="background:#19b5aa"></i>Best Max X</span><span><i style="background:#d98a24"></i>Median Max X</span><span><i class="kx-dash"></i>20m target</span>';
+  const chartWrap = el('div', 'kx-chart-wrap');
+  const chartCanvas = el('canvas', 'kx-chart');
+  chartCanvas.setAttribute('role', 'img');
+  chartCanvas.setAttribute('aria-label', 'Best and median max X distance per generation, with 20 meter target line');
+  chartWrap.append(chartCanvas);
+  sec2.append(t2, legend, chartWrap);
+
+  const sec3 = el('section', 'kx-section');
+  const t3 = el('div', 'kx-section-title'); t3.append(el('span', null, 'Torque Saturation'), el('span', null, 'champion joints'));
+  const heatLegend = el('div', 'kx-heat-legend');
+  const heatScale = el('div', 'kx-heat-scale');
+  heatScale.append(el('span', null, '0% idle'), el('span', null, '60%'), el('span', null, '100% sat'));
+  const jointsGrid = el('div', 'kx-joints');
+  jointsGrid.append(el('div', 'kx-empty', 'No joint telemetry yet.'));
+  sec3.append(t3, heatLegend, heatScale, jointsGrid);
+  panel.append(sec1, sec2, sec3);
+
+  // dock
+  const dock = el('nav', 'kx-panel kx-dock');
+  const viewGroup = el('div', 'kx-group');
+  viewGroup.append(el('span', 'kx-group-label', 'View'));
+  const pills = el('div', 'kx-pills');
+  pills.setAttribute('role', 'group');
+  pills.setAttribute('aria-label', 'Ghost view mode');
+  const viewModeBtns = {};
+  for (const [mode, label, shortLabel] of VIEW_MODES) {
+    const b = el('button', 'kx-pill');
+    b.innerHTML = `<span class="kx-btn-full">${label}</span><span class="kx-btn-short">${shortLabel}</span>`;
+    b.type = 'button'; b.dataset.mode = mode; b.setAttribute('aria-pressed', mode === 'swarm' ? 'true' : 'false');
+    pills.append(b); viewModeBtns[mode] = b;
+  }
+  viewGroup.append(pills);
+  const mkBtn = (label, shortLabel, cls, title) => {
+    const b = el('button', 'kx-btn ' + (cls || ''));
+    b.innerHTML = shortLabel
+      ? `<span class="kx-btn-full">${label}</span><span class="kx-btn-short">${shortLabel}</span>`
+      : label;
+    b.type = 'button';
+    if (title) b.title = title;
+    return b;
+  };
+  const trainBtn = mkBtn('▶ Train 20s', '▶ Train 20s', 'kx-btn-primary', 'Run a 20-second WebGPU training burst (or add +20s to keep evolving)');
+  const abortBtn = mkBtn('■ Stop', '■ Stop', 'kx-btn-danger kx-btn-hidden', 'Stop the current training burst or trial');
+  const trialBtn = mkBtn('Official Trial (3/5)', 'Trial 3/5', 'kx-btn-trial', 'Test the champion on 5 jittered runs; pass 3 to clear');
+  const followBtn = el('button', 'kx-btn kx-btn-ghost kx-btn-util');
+  followBtn.type = 'button';
+  followBtn.title = 'Toggle automatic camera tracking of the leading creature';
+  followBtn.setAttribute('aria-pressed', 'true');
+  followBtn.innerHTML = '<i class="kx-follow-dot"></i><span class="kx-btn-full">Follow Cam</span><span class="kx-btn-short">Follow</span>';
+  const resetBtn = mkBtn('↺ Reset', 'Reset', 'kx-btn-ghost kx-btn-util', 'Discard progress and start fresh with a new seed');
+  const actionGroup = el('div', 'kx-group');
+  actionGroup.append(trainBtn, abortBtn, trialBtn, followBtn, resetBtn);
+  dock.append(viewGroup, el('div', 'kx-divider'), actionGroup);
+
+  // trial overlay
+  const trialCard = el('aside', 'kx-panel kx-trial');
+  trialCard.setAttribute('aria-live', 'polite');
+  const trialHead = el('div', 'kx-trial-head');
+  const trialHeadActions = el('div', 'kx-trial-head-actions');
+  const trialFFBtn = el('button', 'kx-ff-btn', '» FF');
+  trialFFBtn.type = 'button';
+  trialFFBtn.setAttribute('aria-pressed', 'false');
+  trialFFBtn.title = 'Fast-forward Official Trial playback';
+  const trialCloseBtn = el('button', 'kx-close', '×'); trialCloseBtn.type = 'button'; trialCloseBtn.title = 'Hide trial card';
+  trialHeadActions.append(trialFFBtn, trialCloseBtn);
+  trialHead.append(el('div', 'kx-trial-title', 'OFFICIAL TRIAL'), trialHeadActions);
+  const trialSub = el('div', 'kx-trial-sub', `Champion brain · ±2° tilt · ±5% friction · reach ${GOAL_X}m in 3 of 5`);
+  const runsList = el('div', 'kx-runs');
+  const runRows = [];
+  for (let i = 0; i < 5; i++) {
+    const row = el('div', 'kx-run'); row.dataset.status = 'pending';
+    const name = el('span', 'kx-run-name', `Run ${i + 1}`);
+    const jitter = el('span', 'kx-run-jitter', 'tilt —  μ —');
+    const dist = el('span', 'kx-run-dist', '—');
+    const badge = el('span', 'kx-badge', 'WAIT');
+    const bar = el('div', 'kx-run-bar'); const barFill = el('i'); bar.append(barFill);
+    row.append(name, jitter, dist, badge, bar);
+    runsList.append(row);
+    runRows.push({ row, jitter, dist, badge, barFill });
+  }
+  const verdict = el('div', 'kx-verdict', 'AWAITING RUNS — 0/5');
+  trialCard.append(trialHead, trialSub, runsList, verdict);
+  trialCloseBtn.addEventListener('click', () => trialCard.classList.remove('kx-visible'));
+
+  // reset confirmation modal
+  const resetModal = el('div', 'kx-modal');
+  resetModal.setAttribute('role', 'dialog');
+  resetModal.setAttribute('aria-modal', 'true');
+  resetModal.setAttribute('aria-labelledby', 'kx-reset-title');
+  const resetCard = el('div', 'kx-modal-card');
+  const resetTitle = el('div', 'kx-modal-title', 'RESTART TRAINING?');
+  resetTitle.id = 'kx-reset-title';
+  const resetBody = el('div', 'kx-modal-body');
+  const resetActions = el('div', 'kx-modal-actions');
+  const resetCancelBtn = el('button', 'kx-btn kx-btn-ghost', 'Cancel');
+  resetCancelBtn.type = 'button';
+  const resetConfirmBtn = el('button', 'kx-btn kx-btn-danger-solid', 'Restart Training');
+  resetConfirmBtn.type = 'button';
+  resetActions.append(resetCancelBtn, resetConfirmBtn);
+  resetCard.append(resetTitle, resetBody, resetActions);
+  resetModal.append(resetCard);
+
+  let resetResolver = null;
+  function closeResetDialog(confirmed) {
+    resetModal.classList.remove('kx-visible');
+    const r = resetResolver;
+    resetResolver = null;
+    if (r) r(!!confirmed);
+  }
+  resetCancelBtn.addEventListener('click', () => closeResetDialog(false));
+  resetConfirmBtn.addEventListener('click', () => closeResetDialog(true));
+  resetModal.addEventListener('click', (e) => { if (e.target === resetModal) closeResetDialog(false); });
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && resetModal.classList.contains('kx-visible')) closeResetDialog(false);
+  });
+
+  function confirmRestart({ generation = 0, bestMaxX = 0 } = {}) {
+    resetBody.innerHTML = generation > 0
+      ? `This will discard your current champion (<b>Gen ${generation}</b>, best <b>${bestMaxX.toFixed(2)} m</b>) and re-randomize all 1,024 neural networks with a new seed.`
+      : 'Re-randomize all 1,024 neural networks with a fresh random seed?';
+    resetModal.classList.add('kx-visible');
+    resetCancelBtn.focus();
+    return new Promise((resolve) => { resetResolver = resolve; });
+  }
+
+  // error banner
+  const errorBanner = el('div', 'kx-error');
+  errorBanner.setAttribute('role', 'alert');
+  const errorCard = el('div', 'kx-error-card');
+  const errorMsg = el('div', 'kx-error-msg');
+  errorCard.innerHTML = '<div class="kx-error-title">⚠ WEBGPU UNAVAILABLE — CHAMBER OFFLINE</div>';
+  errorCard.append(errorMsg);
+  const tips = el('ul');
+  tips.innerHTML = [
+    'Use <b>Chrome or Edge 113+</b> on desktop (Windows, macOS, ChromeOS). Safari 26+ and Firefox 141+ also ship WebGPU.',
+    'On newer <b>iPhones</b> (iPhone 15 Pro / 16 / 17), use <b>iOS 26+ Safari</b> (or enable <code>Settings → Apps → Safari → Advanced → Feature Flags → WebGPU</code> on iOS 18+).',
+    'Serve the page over <code>http://localhost</code> or <b>HTTPS</b> — WebGPU requires a secure context, so <code>file://</code> will not work. Try <code>npx serve .</code> or <code>python3 -m http.server</code>.',
+    'Make sure hardware acceleration is on and the GPU is not blocklisted, then reload.',
+  ].map((s) => `<li>${s}</li>`).join('');
+  errorCard.append(tips);
+  errorBanner.append(errorCard);
+
+  root.append(canvas, chrome, header, mobileStrip, drawerBackdrop, panel, dock, hint, trialCard, resetModal, errorBanner);
+  host.append(root);
+
+  const fitnessChart = new FitnessChart(chartCanvas);
+
+  let drawerOpen = false;
+  function setDrawerOpen(open) {
+    drawerOpen = !!open;
+    panel.classList.toggle('kx-drawer-open', drawerOpen);
+    drawerBackdrop.classList.toggle('kx-visible', drawerOpen);
+    drawerToggleBtn.setAttribute('aria-expanded', drawerOpen ? 'true' : 'false');
+    drawerToggleBtn.textContent = drawerOpen ? 'Stats ▼' : 'Stats ▲';
+    if (drawerOpen) {
+      requestAnimationFrame(() => fitnessChart.draw());
+    }
+  }
+  drawerToggleBtn.addEventListener('click', () => setDrawerOpen(!drawerOpen));
+  drawerCloseBtn.addEventListener('click', () => setDrawerOpen(false));
+  drawerBackdrop.addEventListener('click', () => setDrawerOpen(false));
+
+  const elements = {
+    root, canvas, header, mobileStrip, panel, dock, statusPill, timer, adapterBadge,
+    trainBtn, startBurstBtn: trainBtn, continueBtn: trainBtn, abortBtn, trialBtn, resetBtn, followBtn,
+    trialFFBtn, trialCloseBtn, resetModal, resetCancelBtn, resetConfirmBtn,
+    drawerToggleBtn, drawerCloseBtn, drawerBackdrop,
+    viewModeBtns, viewModeGroup: pills, trialCard, errorBanner, chartCanvas, jointsGrid, readouts,
+  };
+
+  // --- state ---
+  let runState = 'idle';
+  let offline = false;
+
+  function setRunState(state, opts = {}) {
+    const s = state === 'burst' ? 'training' : state;
+    runState = STATE_LABELS[s] ? s : 'idle';
+    root.dataset.state = offline ? 'offline' : runState;
+    statusPill.textContent = offline ? STATE_LABELS.offline : (opts.label || STATE_LABELS[runState]);
+    const busy = runState === 'training' || runState === 'headless' || runState === 'evaluating';
+    const trial = runState === 'trial';
+    const hasTrained = !!opts.canContinue || busy;
+
+    // Contextual single Train button: "▶ Train 20s" on fresh start -> "+20s Train" while running or continuing
+    trainBtn.innerHTML = hasTrained
+      ? '<span class="kx-btn-full">+20s Train</span><span class="kx-btn-short">+20s</span>'
+      : '<span class="kx-btn-full">▶ Train 20s</span><span class="kx-btn-short">▶ Train 20s</span>';
+    trainBtn.disabled = offline || trial;
+    trainBtn.classList.toggle('kx-btn-hidden', trial);
+
+    // Show Stop only when actively training or running a trial
+    abortBtn.disabled = offline || !(busy || trial);
+    abortBtn.classList.toggle('kx-btn-hidden', !(busy || trial));
+
+    // Show Trial & Reset only when idle so dock stays ultra-clean
+    trialBtn.disabled = offline || busy || trial || (opts.canTrial === false);
+    trialBtn.classList.toggle('kx-btn-hidden', busy || trial);
+    resetBtn.disabled = offline || busy || trial;
+    resetBtn.classList.toggle('kx-btn-hidden', busy || trial);
+
+    for (const b of Object.values(viewModeBtns)) b.disabled = offline || trial;
+    if (!busy && !trial) setCountdown(null);
+  }
+
+  function setTrialFastForward(on) {
+    trialFFBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    trialFFBtn.textContent = on ? '» FF ON' : '» FF';
+  }
+
+  function setCountdown(sec) {
+    if (!fin(sec)) { timer.textContent = '--.-s'; timer.classList.remove('kx-live', 'kx-low'); return; }
+    const s = Math.max(0, sec);
+    timer.textContent = `${s.toFixed(1)}s`;
+    timer.classList.add('kx-live');
+    timer.classList.toggle('kx-low', s <= 5);
+  }
+
+  function setAdapterName(name, ok = true) {
+    adapterBadge.textContent = name || 'unknown adapter';
+    adapterBadge.title = name || '';
+    adapterBadge.classList.toggle('kx-bad', !ok);
+  }
+
+  function setViewMode(mode) {
+    for (const [m, b] of Object.entries(viewModeBtns)) b.setAttribute('aria-pressed', m === mode ? 'true' : 'false');
+    root.dataset.view = mode;
+  }
+
+  function setFollowLeader(on) { followBtn.setAttribute('aria-pressed', on ? 'true' : 'false'); }
+  const isFollowingLeader = () => followBtn.getAttribute('aria-pressed') === 'true';
+
+  function showWebGPUError(msg) {
+    offline = true;
+    errorMsg.textContent = msg || 'navigator.gpu is not available in this browser.';
+    errorBanner.classList.add('kx-visible');
+    setAdapterName('no adapter', false);
+    setRunState('idle');
+  }
+
+  function updateTelemetry(st = {}) {
+    if ('fps' in st) {
+      const fTxt = fmtNum(st.fps, 0);
+      readouts.fps.textContent = fTxt;
+      stripFps.b.textContent = fTxt;
+    }
+    if ('stepsPerSec' in st) readouts.stepsPerSec.textContent = fmtCompact(st.stepsPerSec);
+    if ('simSpeed' in st) readouts.simSpeed.innerHTML = fin(st.simSpeed) ? `${st.simSpeed.toFixed(st.simSpeed >= 100 ? 0 : 1)}<small>× realtime</small>` : '—';
+    if ('generation' in st) {
+      const gTxt = fin(st.generation) ? String(st.generation) : '—';
+      readouts.generation.textContent = gTxt;
+      stripGen.b.textContent = gTxt;
+    }
+    const wall = st.wallTimeSec ?? st.elapsedWallSec;
+    if (wall !== undefined) readouts.wallTime.textContent = fmtClock(wall);
+    if ('timeToGoalSec' in st) {
+      const ok = fin(st.timeToGoalSec);
+      readouts.timeToGoal.innerHTML = ok ? `${st.timeToGoalSec.toFixed(1)}<small>s ✓</small>` : '—';
+      metricCards.timeToGoal.classList.toggle('kx-good', ok);
+    }
+    if ('bestMaxX' in st || 'allTimeBestMaxX' in st) {
+      const b = st.bestMaxX, a = st.allTimeBestMaxX ?? b;
+      readouts.best.innerHTML = `${fmtNum(b)}<small>m</small> <small>/ ${fmtNum(a)} m</small>`;
+      stripBest.b.textContent = fin(a) ? `${a.toFixed(1)}m` : '0.0m';
+      stripBest.item.classList.toggle('kx-good', fin(a) && a >= GOAL_X);
+      const frac = fin(a) ? Math.min(1, Math.max(0, a / GOAL_X)) : 0;
+      bestProgressFill.style.width = `${(frac * 100).toFixed(1)}%`;
+      bestProgress.classList.toggle('kx-done', frac >= 1);
+      metricCards.best.classList.toggle('kx-good', fin(a) && a >= GOAL_X);
+    }
+    if ('medianMaxX' in st) readouts.median.innerHTML = `${fmtNum(st.medianMaxX)}<small>m</small>`;
+    if ('aliveCount' in st || 'nanCount' in st) {
+      const nan = fin(st.nanCount) ? st.nanCount : 0;
+      const alive = fin(st.aliveCount) ? st.aliveCount : null;
+      const pop = st.popSize ?? null;
+      readouts.alive.innerHTML = `${alive == null ? '—' : alive}<small>· ${nan} NaN</small>`;
+      metricCards.alive.title = pop ? `${alive ?? '—'} of ${pop} alive · ${nan} NaN` : '';
+      metricCards.alive.classList.toggle('kx-good', nan === 0);
+      metricCards.alive.classList.toggle('kx-warn', nan > 0);
+    }
+    if ('frameMs' in st) readouts.frameMs.innerHTML = fin(st.frameMs) ? `${st.frameMs.toFixed(1)}<small>ms</small>` : '—';
+    if ('genMs' in st) readouts.genMs.innerHTML = fin(st.genMs) ? `${Math.round(st.genMs)}<small>ms</small>` : '—';
+    const remain = st.burstRemainingSec ?? st.remainingSec;
+    if (remain !== undefined) setCountdown(remain);
+    if (st.adapterName) setAdapterName(st.adapterName);
+    if (Array.isArray(st.history)) fitnessChart.setData(st.history);
+    else if (fin(st.generation) && fin(st.bestMaxX) && st.generation >= fitnessChart.lastGeneration && st.chart !== false) {
+      fitnessChart.push({ generation: st.generation, bestMaxX: st.bestMaxX, medianMaxX: st.medianMaxX });
+    }
+  }
+
+  let jointRows = [];
+  let jointKey = '';
+  function updateJointBars(joints, ratios) {
+    const names = Array.isArray(joints)
+      ? joints.map((j, i) => (typeof j === 'string' ? j : j?.name) || `J${i}`)
+      : Array.from({ length: Math.min(MAX_JOINTS, fin(joints) ? joints : 8) }, (_, i) => `J${i}`);
+    const key = names.join('|');
+    if (key !== jointKey) {
+      jointKey = key;
+      jointsGrid.textContent = '';
+      jointRows = names.map((n) => {
+        const row = el('div', 'kx-joint');
+        const pct = el('span', 'kx-joint-pct', '0%');
+        const bar = el('div', 'kx-joint-bar'); const fill = el('i'); bar.append(fill);
+        const nm = el('span', 'kx-joint-name', n); nm.title = n;
+        row.append(nm, pct, bar);
+        jointsGrid.append(row);
+        return { row, pct, fill };
+      });
+      if (!names.length) jointsGrid.append(el('div', 'kx-empty', 'No joints.'));
+    }
+    const raw = ratios || [];
+    const strided = raw.length === MAX_JOINTS * 4 && typeof raw[0] === 'number';
+    jointRows.forEach((r, i) => {
+      let v = strided ? raw[i * 4 + 1] : raw[i];
+      if (v && typeof v === 'object') v = v.appliedTorqueRatio ?? v.applied_torque_ratio ?? v.ratio;
+      v = fin(v) ? Math.min(1, Math.max(0, v)) : 0;
+      r.fill.style.width = `${(v * 100).toFixed(1)}%`;
+      r.fill.style.backgroundColor = torqueHeatColor(v);
+      r.pct.textContent = `${Math.round(v * 100)}%`;
+      r.row.classList.toggle('kx-sat', v >= 0.95);
+    });
+  }
+
+  function updateTrialUI(ts) {
+    if (!ts || ts.visible === false) { trialCard.classList.remove('kx-visible'); return; }
+    trialCard.classList.add('kx-visible');
+    const runs = ts.runs || [];
+    const total = ts.total ?? 5, required = ts.required ?? 3;
+    const goal = ts.goal ?? GOAL_X;
+    let passCount = 0, doneCount = 0;
+    runRows.forEach((r, i) => {
+      const run = runs[i];
+      if (!run) {
+        r.row.dataset.status = 'pending'; r.jitter.textContent = 'tilt —  μ —'; r.dist.textContent = '—'; r.badge.textContent = 'WAIT'; r.barFill.style.width = '0%';
+        return;
+      }
+      let status = run.status;
+      if (!status) status = run.passed === true ? 'pass' : run.passed === false ? 'fail' : run.running ? 'running' : 'pending';
+      const tilt = run.tiltDeg ?? (fin(run.spawnTiltJitter) ? (run.spawnTiltJitter * 180) / Math.PI : NaN);
+      const fric = run.frictionPct ?? (fin(run.frictionScale) ? (run.frictionScale - 1) * 100 : NaN);
+      const dist = run.distance ?? run.maxX ?? run.finalX;
+      r.row.dataset.status = status;
+      r.jitter.textContent = `tilt ${fin(tilt) ? (tilt >= 0 ? '+' : '') + tilt.toFixed(1) + '°' : '—'}  μ ${fin(fric) ? (fric >= 0 ? '+' : '') + fric.toFixed(1) + '%' : '—'}`;
+      r.dist.textContent = fin(dist) ? `${dist.toFixed(2)} m` : '—';
+      r.badge.textContent = { pass: 'PASS', fail: 'FAIL', running: 'LIVE', pending: 'WAIT' }[status] || 'WAIT';
+      r.barFill.style.width = `${fin(dist) ? Math.min(100, Math.max(0, (dist / goal) * 100)).toFixed(1) : 0}%`;
+      if (status === 'pass') passCount++;
+      if (status === 'pass' || status === 'fail') doneCount++;
+    });
+    if (fin(ts.passCount)) passCount = ts.passCount;
+    const failCount = doneCount - passCount;
+    let v = ts.verdict;
+    if (!v) {
+      if (passCount >= required) v = 'pass';
+      else if (ts.completed || failCount > total - required) v = 'fail';
+    }
+    verdict.classList.toggle('kx-pass', v === 'pass');
+    verdict.classList.toggle('kx-fail', v === 'fail');
+    if (v === 'pass') verdict.textContent = `CHAMBER CLEARED — ${passCount}/${total} PASSED`;
+    else if (v === 'fail') verdict.textContent = `TRIAL FAILED — RETRAIN (${passCount}/${total})`;
+    else verdict.textContent = `${ts.active === false ? 'AWAITING RUNS' : 'TRIAL IN PROGRESS'} — ${passCount}/${total} PASSED · NEED ${required}`;
+  }
+
+  setRunState('idle');
+  setViewMode('swarm');
+
+  return {
+    canvas, elements, fitnessChart,
+    showWebGPUError, updateTelemetry, updateJointBars, updateTrialUI, setViewMode, setRunState,
+    setCountdown, setAdapterName, setFollowLeader, isFollowingLeader, setDrawerOpen,
+    confirmRestart, setTrialFastForward,
+    getRunState: () => runState,
+    destroy() { fitnessChart.destroy(); root.remove(); },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. WebGPUVisualizer — zero-copy instanced renderer
+// ---------------------------------------------------------------------------
+
+// --- column-major mat4 helpers (WebGPU clip-space z in [0, 1]) ---
+function mat4Perspective(fovy, aspect, near, far) {
+  const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+  const m = new Float32Array(16);
+  m[0] = f / aspect; m[5] = f; m[10] = far * nf; m[11] = -1; m[14] = far * near * nf;
+  return m;
+}
+function mat4LookAt(eye, target, up) {
+  let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+  let l = Math.hypot(zx, zy, zz) || 1; zx /= l; zy /= l; zz /= l;
+  let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+  l = Math.hypot(xx, xy, xz) || 1; xx /= l; xy /= l; xz /= l;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  return new Float32Array([
+    xx, yx, zx, 0,
+    xy, yy, zy, 0,
+    xz, yz, zz, 0,
+    -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+    -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+    -(zx * eye[0] + zy * eye[1] + zz * eye[2]), 1,
+  ]);
+}
+function mat4Mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+  }
+  return o;
+}
+
+/**
+ * Unit capsule along X: vertex = (dir.xyz, side). Shader places it at
+ * side * half_length * X + dir * radius, so the same mesh with half_length = 0 is a sphere.
+ * Normals are exactly `dir`. CCW winding seen from outside.
+ */
+function buildCapsuleMesh(segments = 14, hemiRings = 5) {
+  const cols = segments + 1;
+  const rows = [];
+  for (let k = 0; k <= hemiRings; k++) rows.push([(k / hemiRings) * (Math.PI / 2), -1]);
+  for (let k = 0; k <= hemiRings; k++) rows.push([Math.PI / 2 + (k / hemiRings) * (Math.PI / 2), 1]);
+  const verts = new Float32Array(rows.length * cols * 4);
+  let o = 0;
+  for (const [theta, side] of rows) {
+    const st = Math.sin(theta), ct = Math.cos(theta);
+    for (let j = 0; j < cols; j++) {
+      const phi = (j / segments) * Math.PI * 2;
+      verts[o++] = -ct; verts[o++] = st * Math.cos(phi); verts[o++] = st * Math.sin(phi); verts[o++] = side;
+    }
+  }
+  const idx = [];
+  for (let i = 0; i < rows.length - 1; i++) {
+    for (let j = 0; j < segments; j++) {
+      const a = i * cols + j, b = a + 1, c = a + cols, d = c + 1;
+      idx.push(a, b, c, b, d, c);
+    }
+  }
+  const padded = new Uint16Array(idx.length + (idx.length % 2));
+  padded.set(idx);
+  return { verts, indices: padded, indexCount: idx.length };
+}
+
+const ENV_FLOOR = 0, ENV_BACKDROP = 1, ENV_GATE = 2, ENV_SIDE = 3;
+
+function buildEnvironmentMesh(terrain, laneHalfW, goalX) {
+  const v = [];
+  const push = (p, n, mat) => v.push(p[0], p[1], p[2], n[0], n[1], n[2], mat, 0);
+  const quad = (a, b, c, d, n, mat) => { push(a, n, mat); push(b, n, mat); push(c, n, mat); push(a, n, mat); push(c, n, mat); push(d, n, mat); };
+  const box = (x0, y0, z0, x1, y1, z1, mat) => {
+    quad([x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1], [0, 1, 0], mat);
+    quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1], mat);
+    quad([x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [0, 0, -1], mat);
+    quad([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], [1, 0, 0], mat);
+    quad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [-1, 0, 0], mat);
+    quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [0, -1, 0], mat);
+  };
+
+  let segs = (terrain || [])
+    .filter((s) => s && s.p0 && s.p1 && fin(s.p0[0]) && fin(s.p1[0]))
+    .map((s) => ({ p0: [s.p0[0], s.p0[1]], p1: [s.p1[0], s.p1[1]] }))
+    .sort((a, b) => a.p0[0] - b.p0[0]);
+  if (!segs.length) segs = [{ p0: [-10, 0], p1: [goalX + 20, 0] }];
+  // visual aprons beyond the physics terrain
+  const first = segs[0], last = segs[segs.length - 1];
+  segs = [{ p0: [first.p0[0] - 14, first.p0[1]], p1: [first.p0[0], first.p0[1]] }, ...segs, { p0: [last.p1[0], last.p1[1]], p1: [last.p1[0] + 18, last.p1[1]] }];
+
+  let minY = Infinity, maxY = -Infinity;
+  for (const s of segs) { minY = Math.min(minY, s.p0[1], s.p1[1]); maxY = Math.max(maxY, s.p0[1], s.p1[1]); }
+  const baseY = minY - 0.6;
+  const W = laneHalfW;
+  for (const s of segs) {
+    const dx = s.p1[0] - s.p0[0], dy = s.p1[1] - s.p0[1];
+    const l = Math.hypot(dx, dy) || 1;
+    const n = [-dy / l, dx / l, 0];
+    if (n[1] < 0) { n[0] = -n[0]; n[1] = -n[1]; }
+    quad([s.p0[0], s.p0[1], W], [s.p1[0], s.p1[1], W], [s.p1[0], s.p1[1], -W], [s.p0[0], s.p0[1], -W], n, ENV_FLOOR);
+    quad([s.p0[0], baseY, W], [s.p1[0], baseY, W], [s.p1[0], s.p1[1], W], [s.p0[0], s.p0[1], W], [0, 0, 1], ENV_SIDE);
+  }
+  const x0 = segs[0].p0[0], x1 = segs[segs.length - 1].p1[0];
+  // backdrop wall
+  const wallZ = -W - 0.02;
+  quad([x0, baseY, wallZ], [x1, baseY, wallZ], [x1, maxY + 7, wallZ], [x0, maxY + 7, wallZ], [0, 0, 1], ENV_BACKDROP);
+
+  // 20m finish gate
+  let gy = 0;
+  for (const s of segs) if (goalX >= s.p0[0] && goalX <= s.p1[0]) { const t = (goalX - s.p0[0]) / Math.max(1e-6, s.p1[0] - s.p0[0]); gy = s.p0[1] + (s.p1[1] - s.p0[1]) * t; break; }
+  const pw = 0.09, ph = 3.2, pz = W - 0.35;
+  box(goalX - pw, gy, -pz - pw, goalX + pw, gy + ph, -pz + pw, ENV_GATE);
+  box(goalX - pw, gy, pz - pw, goalX + pw, gy + ph, pz + pw, ENV_GATE);
+  box(goalX - pw, gy + ph - 0.18, -pz - pw, goalX + pw, gy + ph, pz + pw, ENV_GATE);
+
+  return { data: new Float32Array(v), vertexCount: v.length / 8, xMin: x0, xMax: x1 };
+}
+
+const WGSL_COMMON = /* wgsl */ `
+struct Frame {
+  view_proj: mat4x4<f32>,
+  cam_pos: vec4<f32>,   // xyz eye, w = time (s)
+  light_dir: vec4<f32>, // xyz direction TO key light, w = goal x
+  counts: vec4<u32>,    // num_bodies, num_joints, active_pop, view_mode
+  misc: vec4<f32>,      // lane half width, fog start, fog range, unused
+};
+const FOG_COLOR = vec3<f32>(0.020, 0.030, 0.040);
+fn apply_fog(col: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+  let d = length(frame.cam_pos.xyz - world);
+  let f = clamp((d - frame.misc.y) / max(frame.misc.z, 1.0), 0.0, 0.88);
+  return mix(col, FOG_COLOR, f);
+}
+`;
+
+const WGSL_ENV = /* wgsl */ `
+@group(0) @binding(0) var<uniform> frame: Frame;
+${WGSL_COMMON}
+
+struct EnvOut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) world: vec3<f32>,
+  @location(1) normal: vec3<f32>,
+  @location(2) @interpolate(flat) mat: f32,
+};
+
+@vertex
+fn vs_env(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) mat: f32) -> EnvOut {
+  var o: EnvOut;
+  o.clip = frame.view_proj * vec4<f32>(pos, 1.0);
+  o.world = pos;
+  o.normal = normal;
+  o.mat = mat;
+  return o;
+}
+
+// anti-aliased grid line: coverage of a line of width_px pixels at integer coords
+fn grid_line(c: f32, fw: f32, width_px: f32) -> f32 {
+  let d = abs(fract(c + 0.5) - 0.5) / max(fw, 1e-6);
+  return clamp(width_px * 0.5 + 0.5 - d, 0.0, 1.0);
+}
+
+@fragment
+fn fs_env(in: EnvOut) -> @location(0) vec4<f32> {
+  let p = in.world;
+  let t = frame.cam_pos.w;
+  let goal = frame.light_dir.w;
+  // ---- all derivatives computed in uniform control flow ----
+  let fx = fwidth(p.x);
+  let fy = fwidth(p.y);
+  let fz = fwidth(p.z);
+  let x1 = grid_line(p.x, fx, 1.0) * (1.0 - smoothstep(0.12, 0.45, fx));
+  let z1 = grid_line(p.z, fz, 1.0) * (1.0 - smoothstep(0.12, 0.45, fz));
+  let y1 = grid_line(p.y, fy, 1.0) * (1.0 - smoothstep(0.12, 0.45, fy));
+  let x5 = grid_line(p.x / 5.0, fx / 5.0, 2.0);
+  let goal_line = clamp(2.5 - abs(p.x - goal) / max(fx, 1e-6), 0.0, 1.0);
+  let start_line = clamp(2.0 - abs(p.x) / max(fx, 1e-6), 0.0, 1.0);
+  let goal_glow = exp(-abs(p.x - goal) * 3.0);
+
+  let n = normalize(in.normal);
+  let v = normalize(frame.cam_pos.xyz - p);
+  let key = normalize(frame.light_dir.xyz);
+  let lane = frame.misc.x;
+  let cyan = vec3<f32>(0.18, 0.90, 0.84);
+  let emerald = vec3<f32>(0.24, 0.86, 0.52);
+  var col = vec3<f32>(0.0);
+
+  if (in.mat < 0.5) {
+    // clinical reflective floor
+    let chk = fract((floor(p.x) + floor(p.z)) * 0.5) * 2.0;
+    col = vec3<f32>(0.050, 0.064, 0.076) + vec3<f32>(0.007) * chk;
+    let past = smoothstep(goal - 0.05, goal + 0.05, p.x);
+    col = mix(col, vec3<f32>(0.040, 0.085, 0.065), past * 0.6);
+    col = mix(col, vec3<f32>(0.13, 0.26, 0.29), max(x1, z1) * 0.55);
+    col = mix(col, vec3<f32>(0.30, 0.72, 0.78), x5 * 0.85);
+    col = mix(col, cyan, start_line * 0.9);
+    let edge = smoothstep(lane - 0.45, lane, abs(p.z));
+    col = col * (1.0 - 0.45 * edge);
+    let stripe = clamp(1.5 - abs(abs(p.z) - (lane - 0.12)) / max(fz, 1e-6), 0.0, 1.0);
+    col = mix(col, vec3<f32>(0.20, 0.55, 0.58), stripe * 0.5);
+    let ndl = max(dot(n, key), 0.0);
+    let h = normalize(key + v);
+    let spec = pow(max(dot(n, h), 0.0), 90.0) * 0.35;
+    let fres = pow(1.0 - max(dot(n, v), 0.0), 4.0);
+    col = col * (0.65 + 0.45 * ndl) + vec3<f32>(spec) + vec3<f32>(0.07, 0.11, 0.13) * fres;
+    col = col + emerald * goal_glow * 0.18;
+    col = mix(col, vec3<f32>(0.75, 1.0, 0.85), goal_line * 0.9);
+  } else if (in.mat < 1.5) {
+    // vertical lab backdrop grid
+    let hgt = clamp(p.y / 7.0, 0.0, 1.0);
+    col = mix(vec3<f32>(0.030, 0.044, 0.054), vec3<f32>(0.018, 0.026, 0.034), hgt);
+    col = mix(col, vec3<f32>(0.09, 0.17, 0.19), max(x1, y1) * 0.5);
+    col = mix(col, vec3<f32>(0.20, 0.48, 0.52), x5 * 0.6);
+    col = col + emerald * goal_glow * 0.22 + emerald * goal_line * 0.6;
+    col = col + cyan * start_line * 0.35;
+  } else if (in.mat < 2.5) {
+    // emissive 20m finish gate
+    let ndv = max(dot(n, v), 0.0);
+    let pulse = 0.85 + 0.15 * sin(t * 3.0);
+    col = mix(emerald * 1.15, vec3<f32>(0.92, 1.0, 0.95), pow(ndv, 3.0) * 0.6) * pulse;
+    return vec4<f32>(col, 1.0);
+  } else {
+    // terrain side faces
+    col = vec3<f32>(0.022, 0.030, 0.036) + vec3<f32>(0.08, 0.16, 0.18) * x5 * 0.6;
+  }
+  return vec4<f32>(apply_fog(col, p), 1.0);
+}
+`;
+
+const WGSL_CREATURES = /* wgsl */ `
+const MAX_BODIES: u32 = ${MAX_BODIES}u;
+const MAX_JOINTS: u32 = ${MAX_JOINTS}u;
+override TRANSLUCENT: u32 = 0u;
+
+struct BodyBlueprint {
+  half_extents: vec2<f32>,
+  inv_mass: f32,
+  inv_inertia: f32,
+  friction: f32,
+  z_layer: f32,
+  init_pos: vec2<f32>,
+  init_angle: f32,
+  foot_slot: u32,
+  _pad: vec2<f32>,
+};
+struct JointBlueprint {
+  body_a: u32,
+  body_b: u32,
+  local_anchor_a: vec2<f32>,
+  local_anchor_b: vec2<f32>,
+  min_angle: f32,
+  max_angle: f32,
+  max_torque: f32,
+  compliance: f32,
+  max_speed: f32,
+  rest_angle: f32,
+};
+struct BodyState {
+  pos: vec2<f32>,
+  prev_pos: vec2<f32>,
+  vel: vec2<f32>,
+  angle: f32,
+  prev_angle: f32,
+  ang_vel: f32,
+  ground_contact: f32,
+  _pad: vec2<f32>,
+};
+struct JointTelemetry {
+  target_vel: f32,
+  applied_torque_ratio: f32,
+  _pad: vec2<f32>,
+};
+
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<storage, read> body_blueprints: array<BodyBlueprint>;
+@group(0) @binding(2) var<storage, read> joint_blueprints: array<JointBlueprint>;
+@group(0) @binding(3) var<storage, read> body_states: array<BodyState>;
+@group(0) @binding(4) var<storage, read> joint_telemetry: array<JointTelemetry>;
+@group(0) @binding(5) var<storage, read> creature_vis: array<vec4<f32>>; // (alpha, highlight, visible, rankNorm)
+${WGSL_COMMON}
+
+struct VSOut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) world: vec3<f32>,
+  @location(1) normal: vec3<f32>,
+  @location(2) @interpolate(flat) vis: vec4<f32>,
+  @location(3) @interpolate(flat) extra: vec4<f32>, // bone: (contact, is_foot, 0, 0) joint: (torque ratio, 0, 0, 0)
+  @location(4) axial: f32,
+};
+
+fn culled() -> VSOut {
+  var o: VSOut;
+  o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0); // all verts collapse outside clip volume -> zero-area, discarded
+  o.world = vec3<f32>(0.0);
+  o.normal = vec3<f32>(0.0, 1.0, 0.0);
+  o.vis = vec4<f32>(0.0);
+  o.extra = vec4<f32>(0.0);
+  o.axial = 0.0;
+  return o;
+}
+
+fn pass_accepts(v: vec4<f32>) -> bool {
+  if (v.z < 0.5) { return false; }
+  if (TRANSLUCENT == 0u) { return v.x >= 0.95; }
+  return v.x < 0.95;
+}
+
+fn sane2(p: vec2<f32>) -> bool { return abs(p.x) < 1.0e5 && abs(p.y) < 1.0e5; } // NaN fails both
+
+fn rot2(v: vec2<f32>, a: f32) -> vec2<f32> {
+  let c = cos(a);
+  let s = sin(a);
+  return vec2<f32>(c * v.x - s * v.y, s * v.x + c * v.y);
+}
+
+@vertex
+fn vs_bone(@location(0) dir: vec3<f32>, @location(1) side: f32, @builtin(instance_index) iid: u32) -> VSOut {
+  let nb = max(frame.counts.x, 1u);
+  let cid = iid / nb;
+  let bid = iid % nb;
+  if (cid >= frame.counts.z) { return culled(); }
+  let vis = creature_vis[cid];
+  if (!pass_accepts(vis)) { return culled(); }
+  let s = body_states[cid * MAX_BODIES + bid];
+  if (!(sane2(s.pos) && abs(s.angle) < 1.0e6)) { return culled(); }
+  let bp = body_blueprints[bid];
+  let hx = max(bp.half_extents.x, 0.0);
+  let r = max(bp.half_extents.y, 0.004);
+  let lx = side * hx + dir.x * r;
+  let lxy = rot2(vec2<f32>(lx, dir.y * r), s.angle);
+  let world = vec3<f32>(s.pos.x + lxy.x, s.pos.y + lxy.y, bp.z_layer + dir.z * r);
+  var o: VSOut;
+  o.clip = frame.view_proj * vec4<f32>(world, 1.0);
+  o.world = world;
+  o.normal = vec3<f32>(rot2(dir.xy, s.angle), dir.z);
+  o.vis = vis;
+  o.extra = vec4<f32>(clamp(s.ground_contact, 0.0, 1.0), select(0.0, 1.0, bp.foot_slot != 0xffffffffu), 0.0, 0.0);
+  o.axial = lx / (hx + r);
+  return o;
+}
+
+@fragment
+fn fs_bone(in: VSOut) -> @location(0) vec4<f32> {
+  let n = normalize(in.normal);
+  let v = normalize(frame.cam_pos.xyz - in.world);
+  let t = frame.cam_pos.w;
+  let hl = in.vis.y;
+  let rank = in.vis.w;
+  let key = normalize(frame.light_dir.xyz);
+  let fill = normalize(vec3<f32>(-0.65, 0.35, 0.65));
+  let back = normalize(vec3<f32>(0.25, 0.55, -0.8));
+
+  var base = vec3<f32>(0.52, 0.78, 0.84);            // ghost: pale x-ray teal
+  var rim_col = vec3<f32>(0.25, 0.95, 1.0);
+  if (hl > 1.5) {                                     // champion: ivory bone, bio-lime rim
+    base = vec3<f32>(0.94, 0.92, 0.85);
+    rim_col = vec3<f32>(0.55, 1.0, 0.70);
+  } else if (hl > 0.5) {                              // top-10: bone fading toward slate by rank
+    base = mix(vec3<f32>(0.88, 0.86, 0.80), vec3<f32>(0.60, 0.70, 0.74), rank);
+  }
+  // skeletal knuckle banding near the capsule ends
+  let band = 1.0 - 0.18 * smoothstep(0.72, 0.9, abs(in.axial)) * (1.0 - smoothstep(0.9, 1.0, abs(in.axial)));
+  let diff = max(dot(n, key), 0.0) * 0.85 + max(dot(n, fill), 0.0) * 0.30 + max(dot(n, back), 0.0) * 0.22 + 0.14;
+  let h = normalize(key + v);
+  let spec = pow(max(dot(n, h), 0.0), 48.0) * 0.45;
+  let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+  var col = base * diff * band + vec3<f32>(spec) + rim_col * rim * (0.35 + 0.35 * min(hl, 2.0));
+  // foot ground-contact cyan pulse
+  let contact = in.extra.x * (0.35 + 0.65 * in.extra.y);
+  col = col + vec3<f32>(0.10, 0.90, 1.0) * contact * (0.30 + 0.20 * sin(t * 12.0));
+  col = apply_fog(col, in.world);
+  var a = 1.0;
+  if (TRANSLUCENT != 0u) {
+    a = clamp(in.vis.x * (0.45 + 1.1 * rim), 0.0, 0.94);
+  }
+  return vec4<f32>(col, a);
+}
+
+@vertex
+fn vs_joint(@location(0) dir: vec3<f32>, @location(1) side: f32, @builtin(instance_index) iid: u32) -> VSOut {
+  let nj = max(frame.counts.y, 1u);
+  let cid = iid / nj;
+  let jid = iid % nj;
+  if (cid >= frame.counts.z) { return culled(); }
+  let vis = creature_vis[cid];
+  if (!pass_accepts(vis)) { return culled(); }
+  let jb = joint_blueprints[jid];
+  let sa = body_states[cid * MAX_BODIES + jb.body_a];
+  if (!(sane2(sa.pos) && abs(sa.angle) < 1.0e6)) { return culled(); }
+  let ba = body_blueprints[jb.body_a];
+  let bb = body_blueprints[jb.body_b];
+  let anchor = sa.pos + rot2(jb.local_anchor_a, sa.angle);
+  let z = 0.5 * (ba.z_layer + bb.z_layer);
+  let raw = joint_telemetry[cid * MAX_JOINTS + jid].applied_torque_ratio;
+  let ratio = select(0.0, clamp(raw, 0.0, 1.0), raw >= 0.0 && raw < 1.0e6); // NaN -> 0
+  let ghost_scale = select(1.0, 0.8, TRANSLUCENT != 0u);
+  let r = max(min(ba.half_extents.y, bb.half_extents.y), 0.01) * (1.45 + 0.35 * ratio) * ghost_scale;
+  let world = vec3<f32>(anchor, z) + dir * r; // side ignored: capsule with zero half-length == sphere
+  var o: VSOut;
+  o.clip = frame.view_proj * vec4<f32>(world, 1.0);
+  o.world = world;
+  o.normal = dir;
+  o.vis = vis;
+  o.extra = vec4<f32>(ratio, side, 0.0, 0.0);
+  o.axial = 0.0;
+  return o;
+}
+
+fn heat(r: f32) -> vec3<f32> {
+  let cyan = vec3<f32>(0.13, 0.86, 1.0);
+  let amber = vec3<f32>(1.0, 0.66, 0.12);
+  let red = vec3<f32>(1.0, 0.10, 0.06);
+  if (r < 0.65) { return mix(cyan, amber, r / 0.65); }
+  return mix(amber, red, (r - 0.65) / 0.35);
+}
+
+@fragment
+fn fs_joint(in: VSOut) -> @location(0) vec4<f32> {
+  let n = normalize(in.normal);
+  let v = normalize(frame.cam_pos.xyz - in.world);
+  let ratio = in.extra.x;
+  let ndv = max(dot(n, v), 0.0);
+  let c = heat(ratio);
+  let sat = smoothstep(0.92, 1.0, ratio) * (0.5 + 0.5 * sin(frame.cam_pos.w * 22.0));
+  var col = c * (0.55 + 0.85 * pow(ndv, 1.5)) + vec3<f32>(1.0, 0.95, 0.9) * pow(ndv, 10.0) * 0.45;
+  col = col + vec3<f32>(1.0, 0.25, 0.15) * sat * 0.6;
+  col = apply_fog(col, in.world);
+  var a = 1.0;
+  if (TRANSLUCENT != 0u) {
+    a = clamp(in.vis.x * (0.6 + 0.9 * ratio) * (0.4 + 0.6 * ndv), 0.0, 0.6);
+  }
+  return vec4<f32>(col, a);
+}
+`;
+
+const FRAME_BYTES = 128;
+const VIEW_MODE_CODES = { swarm: 0, top10: 1, champion: 2, headless: 3 };
+
+class WebGPUVisualizer {
+  constructor({ canvas, device, buffers, blueprint, terrain, popSize } = {}) {
+    if (!canvas || !device || !buffers) throw new Error('WebGPUVisualizer requires { canvas, device, buffers }');
+    this.canvas = canvas;
+    this.device = device;
+    this.buffers = buffers;
+    this.blueprint = blueprint || null;
+    this.terrain = terrain || [];
+    this.popSize = popSize || DEFAULT_POP;
+    this.numBodies = Math.min(MAX_BODIES, blueprint?.bodies?.length || MAX_BODIES);
+    this.numJoints = Math.min(MAX_JOINTS, blueprint?.joints?.length || MAX_JOINTS);
+    this.sampleCount = 4;
+    this.laneHalfW = 2.4;
+
+    this.viewMode = 'swarm';
+    this.topIndices = [];
+    this.championIndex = -1;
+    this.activePopCount = this.popSize;
+
+    const spawnX = blueprint?.bodies?.[0]?.initPos?.[0] ?? 0;
+    const isPortraitPhone = typeof window !== 'undefined' && window.innerWidth < window.innerHeight && window.innerWidth <= 860;
+    this.camera = {
+      yaw: -0.22, pitch: 0.20, dist: isPortraitPhone ? 10.5 : 8.5, fovy: (45 * Math.PI) / 180,
+      x: spawnX + 1.2, targetX: spawnX + 1.2, panX: 0, panY: 0, baseY: 0.65,
+      follow: true, followStiffness: 10.0,
+    };
+    this.onManualPan = null;
+    this.time = 0;
+    this._lastNow = 0;
+    this._initialized = false;
+    this._destroyed = false;
+    this._size = [0, 0];
+    this._frameData = new ArrayBuffer(FRAME_BYTES);
+    this._frameF32 = new Float32Array(this._frameData);
+    this._frameU32 = new Uint32Array(this._frameData);
+  }
+
+  async init() {
+    const { device } = this;
+    this.context = this.canvas.getContext('webgpu');
+    if (!this.context) throw new Error('Could not acquire a WebGPU canvas context.');
+    this.format = navigator.gpu.getPreferredCanvasFormat();
+    this.context.configure({ device, format: this.format, alphaMode: 'opaque' });
+
+    // --- static meshes ---
+    const caps = buildCapsuleMesh();
+    this.capsuleVB = this._createBuffer(caps.verts, GPUBufferUsage.VERTEX);
+    this.capsuleIB = this._createBuffer(caps.indices, GPUBufferUsage.INDEX);
+    this.capsuleIndexCount = caps.indexCount;
+
+    const env = buildEnvironmentMesh(this.terrain, this.laneHalfW, GOAL_X);
+    this.envVB = this._createBuffer(env.data, GPUBufferUsage.VERTEX);
+    this.envVertexCount = env.vertexCount;
+
+    // --- uniforms & creature_vis (16 B / creature) ---
+    this.frameUB = device.createBuffer({ label: 'kx-frame', size: FRAME_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.visCapacity = Math.max(this.popSize, 1);
+    this.visBuffer = device.createBuffer({ label: 'kx-creature-vis', size: this.visCapacity * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this._visData = new Float32Array(this.visCapacity * 4);
+
+    // --- layouts ---
+    const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+    const V = GPUShaderStage.VERTEX;
+    const ro = { type: 'read-only-storage' };
+    this.envBGL = device.createBindGroupLayout({ label: 'kx-env-bgl', entries: [{ binding: 0, visibility: VF, buffer: { type: 'uniform' } }] });
+    this.creatureBGL = device.createBindGroupLayout({
+      label: 'kx-creature-bgl',
+      entries: [
+        { binding: 0, visibility: VF, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: V, buffer: ro },
+        { binding: 2, visibility: V, buffer: ro },
+        { binding: 3, visibility: V, buffer: ro },
+        { binding: 4, visibility: V, buffer: ro },
+        { binding: 5, visibility: V, buffer: ro },
+      ],
+    });
+    this.envBG = device.createBindGroup({ layout: this.envBGL, entries: [{ binding: 0, resource: { buffer: this.frameUB } }] });
+    const B = this.buffers;
+    this.creatureBG = device.createBindGroup({
+      label: 'kx-creature-bg (zero-copy engine buffers)',
+      layout: this.creatureBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.frameUB } },
+        { binding: 1, resource: { buffer: B.bodyBlueprints } },
+        { binding: 2, resource: { buffer: B.jointBlueprints } },
+        { binding: 3, resource: { buffer: B.bodyStates } },
+        { binding: 4, resource: { buffer: B.jointTelemetry } },
+        { binding: 5, resource: { buffer: this.visBuffer } },
+      ],
+    });
+
+    // --- pipelines ---
+    const envModule = device.createShaderModule({ label: 'kx-env-wgsl', code: WGSL_ENV });
+    const creatureModule = device.createShaderModule({ label: 'kx-creature-wgsl', code: WGSL_CREATURES });
+    await this._checkShader(envModule, 'environment');
+    await this._checkShader(creatureModule, 'creature');
+
+    const depthOpaque = { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' };
+    const depthTranslucent = { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' };
+    const multisample = { count: this.sampleCount };
+    const alphaBlend = {
+      color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    };
+
+    const envLayout = device.createPipelineLayout({ bindGroupLayouts: [this.envBGL] });
+    const crLayout = device.createPipelineLayout({ bindGroupLayouts: [this.creatureBGL] });
+
+    const pipelines = await Promise.all([
+      device.createRenderPipelineAsync({
+        label: 'kx-env', layout: envLayout,
+        vertex: {
+          module: envModule, entryPoint: 'vs_env',
+          buffers: [{ arrayStride: 32, attributes: [
+            { shaderLocation: 0, offset: 0, format: 'float32x3' },
+            { shaderLocation: 1, offset: 12, format: 'float32x3' },
+            { shaderLocation: 2, offset: 24, format: 'float32' },
+          ] }],
+        },
+        fragment: { module: envModule, entryPoint: 'fs_env', targets: [{ format: this.format }] },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: depthOpaque, multisample,
+      }),
+      ...[['vs_bone', 'fs_bone'], ['vs_joint', 'fs_joint']].flatMap(([vs, fs]) => [0, 1].map((translucent) =>
+        device.createRenderPipelineAsync({
+          label: `kx-${vs.slice(3)}-${translucent ? 'translucent' : 'opaque'}`,
+          layout: crLayout,
+          vertex: {
+            module: creatureModule, entryPoint: vs, constants: { TRANSLUCENT: translucent },
+            buffers: [{ arrayStride: 16, attributes: [
+              { shaderLocation: 0, offset: 0, format: 'float32x3' },
+              { shaderLocation: 1, offset: 12, format: 'float32' },
+            ] }],
+          },
+          fragment: {
+            module: creatureModule, entryPoint: fs, constants: { TRANSLUCENT: translucent },
+            targets: [translucent ? { format: this.format, blend: alphaBlend } : { format: this.format }],
+          },
+          primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+          depthStencil: translucent ? depthTranslucent : depthOpaque,
+          multisample,
+        }))),
+    ]);
+    [this.envPipeline, this.bonePipelineOpaque, this.bonePipelineTranslucent, this.jointPipelineOpaque, this.jointPipelineTranslucent] = pipelines;
+
+    this._bindInput();
+    if (typeof ResizeObserver !== 'undefined') {
+      this._ro = new ResizeObserver(() => this.resize());
+      this._ro.observe(this.canvas);
+    }
+    this.resize();
+    this._writeVisibility();
+    this._initialized = true;
+    return this;
+  }
+
+  _createBuffer(typed, usage) {
+    const size = Math.ceil(typed.byteLength / 4) * 4;
+    const buf = this.device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(buf, 0, typed.buffer, typed.byteOffset, typed.byteLength);
+    return buf;
+  }
+
+  async _checkShader(module, name) {
+    if (!module.getCompilationInfo) return;
+    const info = await module.getCompilationInfo();
+    const errs = info.messages.filter((m) => m.type === 'error');
+    if (errs.length) throw new Error(`KINEMATICA ${name} shader failed to compile:\n` + errs.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join('\n'));
+  }
+
+  // ---------------- visibility (16 KB creature_vis) ----------------
+  setViewMode(mode) {
+    if (!(mode in VIEW_MODE_CODES)) return;
+    this.viewMode = mode;
+    this._writeVisibility();
+  }
+
+  updateCreatureVisibility(topIndices, championIndex, activePopCount) {
+    this.topIndices = Array.from(topIndices || []);
+    this.championIndex = Number.isInteger(championIndex) ? championIndex : (this.topIndices[0] ?? -1);
+    if (fin(activePopCount)) this.activePopCount = Math.max(0, Math.min(this.visCapacity, activePopCount | 0));
+    this._writeVisibility();
+  }
+
+  _writeVisibility() {
+    if (!this.visBuffer) return;
+    const n = Math.min(this.activePopCount, this.visCapacity);
+    const d = this._visData;
+    d.fill(0);
+    const mode = this.viewMode;
+    const top = this.topIndices.filter((i) => Number.isInteger(i) && i >= 0 && i < n);
+    const champ = this.championIndex >= 0 && this.championIndex < n ? this.championIndex : (top[0] ?? 0);
+    const fullRanking = top.length > 10 && top.length >= n * 0.5;
+    const rankOf = new Map();
+    top.forEach((idx, r) => { if (!rankOf.has(idx)) rankOf.set(idx, r); });
+    const top10 = new Set(top.slice(0, 10));
+    if (!top10.size) for (let i = 0; i < Math.min(10, n); i++) top10.add(i); // pre-ranking fallback
+    const top10List = [...top10];
+
+    for (let i = 0; i < n; i++) {
+      const isChamp = i === champ;
+      const isTop = top10.has(i);
+      let alpha = 0, highlight = 0, visible = 0, rankNorm = 1;
+      if (isChamp) { alpha = 1; highlight = 2; rankNorm = 0; }
+      else if (isTop) { alpha = 1; highlight = 1; rankNorm = top10List.indexOf(i) / Math.max(1, top10List.length - 1); }
+      else {
+        rankNorm = fullRanking && rankOf.has(i) ? rankOf.get(i) / Math.max(1, n - 1) : 0.85;
+        const crowd = Math.min(1, Math.max(0.45, 384 / Math.max(1, n)));
+        alpha = (0.035 + 0.12 * (1 - rankNorm) * (1 - rankNorm)) * crowd + 0.02;
+      }
+      if (mode === 'swarm') visible = 1;
+      else if (mode === 'top10') visible = isChamp || isTop ? 1 : 0;
+      else if (mode === 'champion') visible = isChamp ? 1 : 0;
+      d[i * 4] = alpha; d[i * 4 + 1] = highlight; d[i * 4 + 2] = visible; d[i * 4 + 3] = rankNorm;
+    }
+    this.device.queue.writeBuffer(this.visBuffer, 0, d.buffer, 0, this.visCapacity * 16);
+  }
+
+  // ---------------- camera ----------------
+  setCameraTargetX(x, snap = false) {
+    if (!fin(x) || Math.abs(x) >= 1e5) return;
+    // Lead slightly ahead (+1.2m) so the creature stays framed cleanly left-of-center with runway visible ahead
+    const leadX = x + 1.2;
+    this.camera.targetX = leadX;
+    if (snap && this.camera.follow) {
+      this.camera.x = leadX;
+    }
+  }
+
+  setFollowLeader(on) {
+    this.camera.follow = !!on;
+    if (on) {
+      this.camera.panX = 0;
+      this.camera.panY = 0;
+    }
+  }
+
+  resetCamera() {
+    const isPortraitPhone = typeof window !== 'undefined' && window.innerWidth < window.innerHeight && window.innerWidth <= 860;
+    Object.assign(this.camera, { yaw: -0.22, pitch: 0.20, dist: isPortraitPhone ? 10.5 : 8.5, panX: 0, panY: 0 });
+  }
+
+  _bindInput() {
+    const c = this.canvas, cam = this.camera;
+    const pointers = new Map(); // pointerId -> { x, y, pan }
+    let pinchPrevDist = null;
+    let pinchPrevMid = null;
+    let lastTapMs = 0;
+    let lastTapPos = null;
+    let downPos = null;
+    let movedDuringTap = false;
+
+    const getTwo = () => {
+      const it = pointers.values();
+      return [it.next().value, it.next().value];
+    };
+
+    this._onDown = (e) => {
+      c.setPointerCapture?.(e.pointerId);
+      const pan = e.pointerType !== 'touch' && (e.button === 2 || e.button === 1 || e.shiftKey);
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, pan });
+      if (pointers.size === 1) {
+        downPos = { x: e.clientX, y: e.clientY };
+        movedDuringTap = false;
+        pinchPrevDist = null;
+        pinchPrevMid = null;
+      } else if (pointers.size === 2) {
+        movedDuringTap = true;
+        const [a, b] = getTwo();
+        pinchPrevDist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+        pinchPrevMid = { x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y) };
+      }
+    };
+
+    this._onMove = (e) => {
+      const p = pointers.get(e.pointerId);
+      if (!p) return;
+      const dx = e.clientX - p.x;
+      const dy = e.clientY - p.y;
+      p.x = e.clientX;
+      p.y = e.clientY;
+      if (downPos && Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 10) {
+        movedDuringTap = true;
+      }
+
+      if (pointers.size >= 2) {
+        // Two-finger pinch zoom + two-finger pan (iPhone/iPad multi-touch)
+        const [a, b] = getTwo();
+        const dist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+        const mid = { x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y) };
+        if (pinchPrevDist !== null && pinchPrevDist > 4) {
+          const scale = pinchPrevDist / dist;
+          cam.dist = Math.max(1.4, Math.min(60, cam.dist * scale));
+        }
+        if (pinchPrevMid !== null) {
+          const mdx = mid.x - pinchPrevMid.x;
+          const mdy = mid.y - pinchPrevMid.y;
+          if (Math.hypot(mdx, mdy) > 1.5 && cam.follow) {
+            cam.follow = false;
+            this.onManualPan?.();
+          }
+          const s = cam.dist * 0.0022;
+          cam.panX -= mdx * s * Math.cos(cam.yaw);
+          cam.panY = Math.max(-1, Math.min(6, cam.panY + mdy * s));
+        }
+        pinchPrevDist = dist;
+        pinchPrevMid = mid;
+        return;
+      }
+
+      if (p.pan) {
+        if (Math.hypot(dx, dy) > 1.5 && cam.follow) {
+          cam.follow = false;
+          this.onManualPan?.();
+        }
+        const s = cam.dist * 0.0018;
+        cam.panX -= dx * s * Math.cos(cam.yaw);
+        cam.panY = Math.max(-1, Math.min(6, cam.panY + dy * s));
+      } else {
+        cam.yaw -= dx * 0.006;
+        cam.pitch = Math.max(-0.05, Math.min(1.45, cam.pitch + dy * 0.005));
+      }
+    };
+
+    this._onUp = (e) => {
+      const wasTouch = e.pointerType === 'touch';
+      const wasSingle = pointers.size === 1;
+      pointers.delete(e.pointerId);
+      c.releasePointerCapture?.(e.pointerId);
+      if (pointers.size < 2) {
+        pinchPrevDist = null;
+        pinchPrevMid = null;
+      }
+      if (wasTouch && wasSingle && !movedDuringTap) {
+        const now = performance.now();
+        if (lastTapPos && now - lastTapMs < 320 && Math.hypot(e.clientX - lastTapPos.x, e.clientY - lastTapPos.y) < 32) {
+          this.resetCamera();
+          lastTapMs = 0;
+          lastTapPos = null;
+        } else {
+          lastTapMs = now;
+          lastTapPos = { x: e.clientX, y: e.clientY };
+        }
+      }
+    };
+
+    this._onWheel = (e) => {
+      e.preventDefault();
+      const k = Math.exp(e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0012));
+      cam.dist = Math.max(1.2, Math.min(60, cam.dist * k));
+    };
+    this._onCtx = (e) => e.preventDefault();
+    this._onDbl = () => this.resetCamera();
+    this._onOrient = () => setTimeout(() => this.resize(), 120);
+    c.addEventListener('pointerdown', this._onDown);
+    c.addEventListener('pointermove', this._onMove);
+    c.addEventListener('pointerup', this._onUp);
+    c.addEventListener('pointercancel', this._onUp);
+    c.addEventListener('wheel', this._onWheel, { passive: false });
+    c.addEventListener('contextmenu', this._onCtx);
+    c.addEventListener('dblclick', this._onDbl);
+    window.addEventListener('orientationchange', this._onOrient);
+  }
+
+  // ---------------- resize ----------------
+  resize() {
+    if (!this.context || this._destroyed) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const maxDim = this.device.limits?.maxTextureDimension2D || 8192;
+    const w = Math.max(1, Math.min(maxDim, Math.round((this.canvas.clientWidth || 1) * dpr)));
+    const h = Math.max(1, Math.min(maxDim, Math.round((this.canvas.clientHeight || 1) * dpr)));
+    if (w === this._size[0] && h === this._size[1] && this.depthTex) return;
+    this._size = [w, h];
+    this.canvas.width = w;
+    this.canvas.height = h;
+    this.depthTex?.destroy();
+    this.msaaTex?.destroy();
+    this.depthTex = this.device.createTexture({ label: 'kx-depth', size: [w, h], format: 'depth24plus', sampleCount: this.sampleCount, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    this.msaaTex = this.device.createTexture({ label: 'kx-msaa', size: [w, h], format: this.format, sampleCount: this.sampleCount, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    this.depthView = this.depthTex.createView();
+    this.msaaView = this.msaaTex.createView();
+  }
+
+  // ---------------- render ----------------
+  render(dt) {
+    if (!this._initialized || this._destroyed || this.viewMode === 'headless') return;
+    const now = performance.now();
+    if (!fin(dt)) dt = this._lastNow ? (now - this._lastNow) / 1000 : 1 / 60;
+    this._lastNow = now;
+    dt = Math.min(Math.max(dt, 0), 0.1);
+    this.time += dt;
+
+    if (this.canvas.width !== this._size[0] || this.canvas.height !== this._size[1] ||
+        Math.round(this.canvas.clientWidth * Math.min(window.devicePixelRatio || 1, 2)) !== this._size[0]) this.resize();
+    const [w, h] = this._size;
+
+    // camera: responsive, lag-free exponential tracking of the leader
+    const cam = this.camera;
+    if (cam.follow) {
+      const stiff = cam.followStiffness || 10.0;
+      cam.x += (cam.targetX - cam.x) * (1 - Math.exp(-dt * stiff));
+    }
+    const target = [cam.x + cam.panX, cam.baseY + cam.panY, 0];
+    const cp = Math.cos(cam.pitch);
+    const eye = [target[0] + cam.dist * cp * Math.sin(cam.yaw), target[1] + cam.dist * Math.sin(cam.pitch), target[2] + cam.dist * cp * Math.cos(cam.yaw)];
+    const proj = mat4Perspective(cam.fovy, w / h, 0.05, 250);
+    const view = mat4LookAt(eye, target, [0, 1, 0]);
+    const vp = mat4Mul(proj, view);
+
+    const F = this._frameF32, U = this._frameU32;
+    F.set(vp, 0);
+    F[16] = eye[0]; F[17] = eye[1]; F[18] = eye[2]; F[19] = this.time;
+    const kl = Math.hypot(-0.35, 0.85, 0.45);
+    F[20] = -0.35 / kl; F[21] = 0.85 / kl; F[22] = 0.45 / kl; F[23] = GOAL_X;
+    U[24] = this.numBodies; U[25] = this.numJoints; U[26] = Math.min(this.activePopCount, this.visCapacity); U[27] = VIEW_MODE_CODES[this.viewMode] ?? 0;
+    F[28] = this.laneHalfW; F[29] = 14 + cam.dist; F[30] = 70; F[31] = 0;
+    this.device.queue.writeBuffer(this.frameUB, 0, this._frameData);
+
+    const pop = Math.min(this.activePopCount, this.visCapacity);
+    const encoder = this.device.createCommandEncoder({ label: 'kx-render' });
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: this.msaaView,
+        resolveTarget: this.context.getCurrentTexture().createView(),
+        clearValue: { r: 0.020, g: 0.030, b: 0.040, a: 1 },
+        loadOp: 'clear', storeOp: 'discard',
+      }],
+      depthStencilAttachment: { view: this.depthView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+    });
+    // 1) opaque sterile-lab environment + 20m gate
+    pass.setPipeline(this.envPipeline);
+    pass.setBindGroup(0, this.envBG);
+    pass.setVertexBuffer(0, this.envVB);
+    pass.draw(this.envVertexCount);
+
+    if (pop > 0) {
+      pass.setBindGroup(0, this.creatureBG);
+      pass.setVertexBuffer(0, this.capsuleVB);
+      pass.setIndexBuffer(this.capsuleIB, 'uint16');
+      // 2) opaque champion / top-10 (depth write) — drawn before ghosts so ghosts depth-test against them
+      pass.setPipeline(this.bonePipelineOpaque);
+      pass.drawIndexed(this.capsuleIndexCount, pop * this.numBodies);
+      pass.setPipeline(this.jointPipelineOpaque);
+      pass.drawIndexed(this.capsuleIndexCount, pop * this.numJoints);
+      // 3) translucent swarm ghosts (alpha blend, depth read, no depth write)
+      if (this.viewMode === 'swarm') {
+        pass.setPipeline(this.bonePipelineTranslucent);
+        pass.drawIndexed(this.capsuleIndexCount, pop * this.numBodies);
+        pass.setPipeline(this.jointPipelineTranslucent);
+        pass.drawIndexed(this.capsuleIndexCount, pop * this.numJoints);
+      }
+    }
+    pass.end();
+    this.device.queue.submit([encoder.finish()]);
+  }
+
+  destroy() {
+    this._destroyed = true;
+    this._initialized = false;
+    this._ro?.disconnect();
+    const c = this.canvas;
+    if (this._onDown) {
+      c.removeEventListener('pointerdown', this._onDown);
+      c.removeEventListener('pointermove', this._onMove);
+      c.removeEventListener('pointerup', this._onUp);
+      c.removeEventListener('pointercancel', this._onUp);
+      c.removeEventListener('wheel', this._onWheel);
+      c.removeEventListener('contextmenu', this._onCtx);
+      c.removeEventListener('dblclick', this._onDbl);
+      if (this._onOrient) window.removeEventListener('orientationchange', this._onOrient);
+    }
+    // only destroy resources this visualizer owns; engine buffers are shared
+    for (const r of [this.capsuleVB, this.capsuleIB, this.envVB, this.frameUB, this.visBuffer, this.depthTex, this.msaaTex]) r?.destroy?.();
+    try { this.context?.unconfigure?.(); } catch { /* ignore */ }
+  }
+}
+
+return { APP_STYLES, FitnessChart, createUI, WebGPUVisualizer, torqueHeatColor };
+})(WGSLCore);
+
+// =============================================================================
+// SECTION 4: APPLICATION ORCHESTRATOR, BURST LOOP & OFFICIAL TRIAL
+// =============================================================================
+(async function main() {
+  const { SIM_CONSTANTS } = WGSLCore;
+  const { checkWebGPUSupport, KinematicaEngine } = GPUEngine;
+  const { createUI, WebGPUVisualizer } = HUDVisualizer;
+
+  const GOAL_X = SIM_CONSTANTS.GOAL_DISTANCE;
+  const STEPS_PER_GEN = 480; // 8.0 simulated seconds at 60 Hz
+  const BURST_STEPS_PER_FRAME = 8; // 8x realtime during visual 20s burst (~1 gen/sec at 60 FPS)
+  const TRIAL_STEPS_PER_FRAME = 2; // 2x watchable playback during Official Trial
+  const TRIAL_MAX_STEPS = 540;     // 9.0 simulated seconds max per trial run
+  const TRIAL_CONFIGS = [
+    { tiltDeg: +2.0, frictionScale: 0.95 },
+    { tiltDeg: -2.0, frictionScale: 1.05 },
+    { tiltDeg: +1.3, frictionScale: 0.97 },
+    { tiltDeg: -1.5, frictionScale: 1.03 },
+    { tiltDeg: +0.7, frictionScale: 0.95 },
+  ];
+
+  const appHost = document.getElementById('app');
+  const ui = createUI(appHost);
+
+  // ---- Startup WebGPU Check ----
+  const support = await checkWebGPUSupport();
+  if (!support.ok) {
+    ui.showWebGPUError(support.error || 'WebGPU adapter unavailable.');
+    window.__KINEMATICA__ = { ok: false, error: support.error };
+    return;
+  }
+  ui.setAdapterName(support.adapterName, true);
+
+  // ---- Engine & Zero-Copy Visualizer Init ----
+  const engine = new KinematicaEngine({
+    popSize: SIM_CONSTANTS.POP_SIZE,
+    stepsPerGen: STEPS_PER_GEN,
+    seed: 1337,
+    sigma: 0.08,
+  });
+
+  try {
+    await engine.init();
+  } catch (err) {
+    ui.showWebGPUError(err && err.message ? err.message : String(err));
+    window.__KINEMATICA__ = { ok: false, error: String(err) };
+    return;
+  }
+
+  const gpuRes = engine.getGPUResources();
+  const visualizer = new WebGPUVisualizer({
+    canvas: ui.canvas,
+    device: gpuRes.device,
+    buffers: gpuRes.buffers,
+    blueprint: gpuRes.blueprint,
+    terrain: gpuRes.terrain,
+    popSize: gpuRes.popSize,
+  });
+
+  try {
+    await visualizer.init();
+  } catch (err) {
+    ui.showWebGPUError('Visualizer init failed: ' + (err && err.message ? err.message : String(err)));
+    window.__KINEMATICA__ = { ok: false, error: String(err) };
+    return;
+  }
+
+  // ---- Initial UI & Visibility State ----
+  let viewMode = 'swarm';
+  let preTrialViewMode = 'swarm';
+  let mode = 'idle'; // 'idle' | 'burst' | 'trial'
+  let burstEndMs = 0;
+  let totalBurstSecondsUsed = 0;
+  let abortRequested = false;
+  let evolvingInFlight = false;
+  let trialFastForward = false;
+  let currentChampionSlot = 0;
+  let currentTopIndices = Array.from({ length: 10 }, (_, i) => i);
+  let genCameraMaxX = 0; // monotonic forward tracking within current generation to prevent camera whips
+
+  // Rolling FPS, frame-time & step throughput counters (on-device profiler)
+  let fpsSmooth = 60;
+  let frameMsSmooth = 16.7;
+  let lastGenStartMs = performance.now();
+  let lastGenDurationMs = null;
+  let lastRafMs = performance.now();
+  let stepWindowStartMs = performance.now();
+  let stepsInWindow = 0;
+  let stepsPerSecSmooth = 0;
+  let frameCounter = 0;
+  let lastJointPollMs = 0;
+  let lastSummaryPollMs = 0;
+  let headlessLoopRunning = false;
+
+  visualizer.onManualPan = () => {
+    ui.setFollowLeader(false);
+  };
+  visualizer.setViewMode(viewMode);
+  visualizer.updateCreatureVisibility(currentTopIndices, currentChampionSlot, engine.popSize);
+  visualizer.setCameraTargetX(0, true);
+  ui.updateJointBars(gpuRes.blueprint.joints, new Float32Array(gpuRes.blueprint.joints.length));
+  ui.updateTelemetry({
+    fps: 60,
+    frameMs: 16.7,
+    genMs: null,
+    stepsPerSec: 0,
+    simSpeed: 0,
+    generation: 0,
+    wallTimeSec: 0,
+    timeToGoalSec: null,
+    bestMaxX: 0,
+    allTimeBestMaxX: 0,
+    medianMaxX: 0,
+    aliveCount: engine.popSize,
+    nanCount: 0,
+    popSize: engine.popSize,
+    chart: false,
+  });
+  ui.setRunState('idle', { canContinue: false, canTrial: false });
+
+  function updateStepRate(addedSteps) {
+    stepsInWindow += addedSteps;
+    const now = performance.now();
+    const dtMs = now - stepWindowStartMs;
+    if (dtMs >= 350) {
+      const inst = (stepsInWindow * 1000) / dtMs;
+      stepsPerSecSmooth = stepsPerSecSmooth > 0 ? stepsPerSecSmooth * 0.4 + inst * 0.6 : inst;
+      stepsInWindow = 0;
+      stepWindowStartMs = now;
+    }
+  }
+
+  function applyGenerationStats(stats) {
+    const now = performance.now();
+    lastGenDurationMs = now - lastGenStartMs;
+    lastGenStartMs = now;
+    // After evaluateAndEvolve(), slot 0 holds bestEverWeights and slots 0..9 hold the top 10 elites!
+    currentChampionSlot = 0;
+    currentTopIndices = Array.from({ length: Math.min(10, engine.popSize) }, (_, i) => i);
+    visualizer.updateCreatureVisibility(currentTopIndices, currentChampionSlot, engine.popSize);
+    // Snap cleanly back to starting line on new generation instead of slowly whipping backwards
+    genCameraMaxX = 0;
+    visualizer.setCameraTargetX(0, true);
+
+    const remainingSec = mode === 'burst' ? Math.max(0, (burstEndMs - now) / 1000) : undefined;
+    ui.updateTelemetry({
+      fps: fpsSmooth,
+      frameMs: frameMsSmooth,
+      genMs: lastGenDurationMs,
+      stepsPerSec: stepsPerSecSmooth,
+      simSpeed: stepsPerSecSmooth * SIM_CONSTANTS.FIXED_DT,
+      generation: stats.generation,
+      wallTimeSec: stats.elapsedWallSec,
+      timeToGoalSec: stats.timeToGoalSec,
+      bestMaxX: stats.bestMaxX,
+      allTimeBestMaxX: stats.allTimeBestMaxX,
+      medianMaxX: stats.medianMaxX,
+      aliveCount: stats.aliveCount,
+      nanCount: stats.nanCount,
+      popSize: engine.popSize,
+      burstRemainingSec: remainingSec,
+    });
+  }
+
+  function setActiveViewMode(nextMode) {
+    viewMode = nextMode;
+    ui.setViewMode(nextMode);
+    visualizer.setViewMode(nextMode);
+    if (mode === 'burst') {
+      ui.setRunState(viewMode === 'headless' ? 'headless' : 'training', {
+        canContinue: true,
+        canTrial: false,
+      });
+      if (viewMode === 'headless' && !headlessLoopRunning) {
+        runHeadlessBurstLoop();
+      }
+    }
+  }
+
+  function finishBurst() {
+    mode = 'idle';
+    engine.pauseClock();
+    ui.setCountdown(null);
+    const hasTrained = engine.generation > 0 || engine.lastStats !== null;
+    ui.setRunState('idle', { canContinue: hasTrained, canTrial: hasTrained });
+  }
+
+  function startBurst(durationSec = 20) {
+    if (mode === 'trial') return;
+    abortRequested = false;
+    const now = performance.now();
+    if (mode === 'burst') {
+      burstEndMs = Math.max(burstEndMs, now) + durationSec * 1000;
+    } else {
+      mode = 'burst';
+      burstEndMs = now + durationSec * 1000;
+      stepWindowStartMs = now;
+      stepsInWindow = 0;
+      engine.resumeClock();
+    }
+    totalBurstSecondsUsed += durationSec;
+    ui.setRunState(viewMode === 'headless' ? 'headless' : 'training', {
+      canContinue: true,
+      canTrial: false,
+    });
+    if (viewMode === 'headless' && !headlessLoopRunning) {
+      runHeadlessBurstLoop();
+    }
+  }
+
+  async function runHeadlessBurstLoop() {
+    if (headlessLoopRunning) return;
+    headlessLoopRunning = true;
+    try {
+      while (mode === 'burst' && viewMode === 'headless' && !abortRequested) {
+        const now = performance.now();
+        if (now >= burstEndMs) {
+          finishBurst();
+          break;
+        }
+        const remainingSteps = Math.max(1, engine.stepsPerGen - engine.stepCount);
+        engine.stepSimulation(remainingSteps);
+        updateStepRate(remainingSteps);
+        const stats = await engine.evaluateAndEvolve();
+        if (!stats || abortRequested) break;
+        applyGenerationStats(stats);
+        // Yield once per generation so UI buttons & timer remain immediately responsive
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    } finally {
+      headlessLoopRunning = false;
+    }
+  }
+
+  // ---- Official Trial (5 jittered runs, pass 3/5) ----
+  async function runOfficialTrial() {
+    if (mode === 'trial') return null;
+    if (mode === 'burst') finishBurst();
+    abortRequested = false;
+    mode = 'trial';
+    preTrialViewMode = viewMode;
+
+    engine.pauseClock();
+    engine.loadChampionIntoSlot0();
+    visualizer.setViewMode('champion');
+    ui.setViewMode('champion');
+    visualizer.updateCreatureVisibility([0], 0, 1);
+    visualizer.setCameraTargetX(0);
+    ui.setRunState('trial', { canContinue: false, canTrial: false });
+
+    const runs = TRIAL_CONFIGS.map((cfg, i) => ({
+      index: i,
+      tiltDeg: cfg.tiltDeg,
+      frictionScale: cfg.frictionScale,
+      distance: 0,
+      maxX: 0,
+      status: 'pending',
+      passed: null,
+      alive: true,
+    }));
+    let passCount = 0;
+
+    ui.updateTrialUI({ visible: true, active: true, completed: false, passCount: 0, total: 5, required: 3, goal: GOAL_X, runs });
+
+    for (let i = 0; i < TRIAL_CONFIGS.length; i++) {
+      if (abortRequested) break;
+      const cfg = TRIAL_CONFIGS[i];
+      const runRec = runs[i];
+      runRec.status = 'running';
+      ui.updateTrialUI({ visible: true, active: true, completed: false, passCount, total: 5, required: 3, goal: GOAL_X, runs });
+
+      engine.resetSimulation({
+        spawnTiltJitter: (cfg.tiltDeg * Math.PI) / 180,
+        frictionScale: cfg.frictionScale,
+        popSize: 1,
+        seed: (engine.seed ^ ((i + 1) * 0x9e3779b1)) >>> 0,
+      });
+      visualizer.setCameraTargetX(0, true);
+
+      let steps = 0;
+      let clearedAtStep = -1;
+      let latestSummary = null;
+
+      while (steps < TRIAL_MAX_STEPS && !abortRequested) {
+        const batch = trialFastForward ? Math.min(45, TRIAL_MAX_STEPS - steps) : TRIAL_STEPS_PER_FRAME;
+        engine.stepSimulation(batch);
+        steps += batch;
+        updateStepRate(batch);
+
+        // Poll slot 0 fitness & joint telemetry frequently for smooth camera tracking (or every FF batch)
+        if (trialFastForward || steps % 4 === 0 || steps >= TRIAL_MAX_STEPS) {
+          latestSummary = await engine.readFitnessSummary();
+          const ratios = await engine.readChampionJointTelemetry(0);
+          ui.updateJointBars(gpuRes.blueprint.joints, ratios);
+          if (latestSummary) {
+            runRec.maxX = latestSummary.bestMaxX;
+            runRec.distance = latestSummary.bestMaxX;
+            runRec.alive = latestSummary.aliveCount > 0;
+            visualizer.setCameraTargetX(latestSummary.leaderX, trialFastForward);
+            ui.updateTrialUI({ visible: true, active: true, completed: false, passCount, total: 5, required: 3, goal: GOAL_X, runs });
+            if (!runRec.alive) break;
+            if (clearedAtStep < 0 && runRec.maxX >= GOAL_X) clearedAtStep = steps;
+          }
+        }
+        if (clearedAtStep >= 0 && (trialFastForward || steps - clearedAtStep >= 24)) break;
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+
+      if (abortRequested) break;
+      if (!latestSummary) latestSummary = await engine.readFitnessSummary();
+      if (latestSummary) {
+        runRec.maxX = latestSummary.bestMaxX;
+        runRec.distance = latestSummary.bestMaxX;
+        runRec.alive = latestSummary.aliveCount > 0;
+      }
+      runRec.passed = runRec.alive && runRec.maxX >= GOAL_X;
+      runRec.status = runRec.passed ? 'pass' : 'fail';
+      if (runRec.passed) passCount++;
+
+      ui.updateTrialUI({ visible: true, active: true, completed: i === TRIAL_CONFIGS.length - 1, passCount, total: 5, required: 3, goal: GOAL_X, runs });
+      await new Promise((r) => setTimeout(r, trialFastForward ? 40 : 220));
+    }
+
+    // Restore population state & nominal chamber physics
+    engine.restorePopulationWeights();
+    engine.resetSimulation({
+      spawnTiltJitter: 0,
+      frictionScale: 1.0,
+      popSize: engine.popSize,
+    });
+    const restoreMode = preTrialViewMode === 'headless' ? 'swarm' : preTrialViewMode;
+    viewMode = restoreMode;
+    ui.setViewMode(restoreMode);
+    visualizer.setViewMode(restoreMode);
+    visualizer.updateCreatureVisibility(currentTopIndices, currentChampionSlot, engine.popSize);
+    genCameraMaxX = 0;
+    visualizer.setCameraTargetX(0, true);
+
+    const completed = !abortRequested;
+    const verdict = passCount >= 3 ? 'pass' : 'fail';
+    ui.updateTrialUI({
+      visible: true,
+      active: false,
+      completed,
+      passCount,
+      total: 5,
+      required: 3,
+      goal: GOAL_X,
+      verdict: completed ? verdict : undefined,
+      runs,
+    });
+
+    mode = 'idle';
+    const hasTrained = engine.generation > 0 || engine.lastStats !== null;
+    ui.setRunState('idle', { canContinue: hasTrained, canTrial: hasTrained });
+    return { passed: completed && passCount >= 3, passCount, totalRuns: 5, aborted: abortRequested, runs };
+  }
+
+  // ---- Wire Controls ----
+  for (const [m, btn] of Object.entries(ui.elements.viewModeBtns)) {
+    btn.addEventListener('click', () => {
+      if (mode === 'trial') return;
+      setActiveViewMode(m);
+    });
+  }
+
+  ui.elements.trainBtn.addEventListener('click', () => {
+    lastGenStartMs = performance.now();
+    startBurst(20);
+  });
+  ui.elements.abortBtn.addEventListener('click', () => {
+    abortRequested = true;
+    if (mode === 'burst') finishBurst();
+  });
+  ui.elements.trialBtn.addEventListener('click', () => {
+    runOfficialTrial();
+  });
+  ui.elements.trialFFBtn.addEventListener('click', () => {
+    trialFastForward = !trialFastForward;
+    ui.setTrialFastForward(trialFastForward);
+  });
+  ui.elements.resetBtn.addEventListener('click', async () => {
+    if (mode !== 'idle') return;
+    const confirmed = await ui.confirmRestart({
+      generation: engine.generation,
+      bestMaxX: Number.isFinite(engine.allTimeBestMaxX) ? engine.allTimeBestMaxX : 0,
+    });
+    if (!confirmed) return;
+    const nextSeed = ((engine.seed * 1664525 + 1013904223) >>> 0) || 1337;
+    engine.resetEvolution(nextSeed);
+    currentChampionSlot = 0;
+    currentTopIndices = Array.from({ length: 10 }, (_, i) => i);
+    genCameraMaxX = 0;
+    lastGenDurationMs = null;
+    visualizer.updateCreatureVisibility(currentTopIndices, currentChampionSlot, engine.popSize);
+    visualizer.setCameraTargetX(0, true);
+    ui.fitnessChart.clear();
+    ui.updateTrialUI({ visible: false });
+    ui.updateTelemetry({
+      frameMs: frameMsSmooth,
+      genMs: null,
+      stepsPerSec: 0,
+      simSpeed: 0,
+      generation: 0,
+      wallTimeSec: 0,
+      timeToGoalSec: null,
+      bestMaxX: 0,
+      allTimeBestMaxX: 0,
+      medianMaxX: 0,
+      aliveCount: engine.popSize,
+      nanCount: 0,
+      popSize: engine.popSize,
+      chart: false,
+    });
+    ui.setRunState('idle', { canContinue: false, canTrial: false });
+  });
+  ui.elements.followBtn.addEventListener('click', () => {
+    const next = !ui.isFollowingLeader();
+    ui.setFollowLeader(next);
+    visualizer.setFollowLeader(next);
+    if (next) visualizer.setCameraTargetX(genCameraMaxX, true);
+  });
+
+  // ---- Main 60 FPS Render & Visual-Training Loop ----
+  function tick(nowMs) {
+    const rawDtMs = Math.max(1, nowMs - lastRafMs);
+    const dtSec = Math.min(0.1, rawDtMs / 1000);
+    lastRafMs = nowMs;
+    const instFps = 1 / dtSec;
+    fpsSmooth = fpsSmooth * 0.9 + instFps * 0.1;
+    frameMsSmooth = frameMsSmooth * 0.9 + Math.min(100, rawDtMs) * 0.1;
+    frameCounter++;
+
+    if (mode === 'burst' && viewMode !== 'headless') {
+      const remainingSec = Math.max(0, (burstEndMs - nowMs) / 1000);
+      ui.setCountdown(remainingSec);
+      if (remainingSec <= 0) {
+        finishBurst();
+      } else if (!evolvingInFlight) {
+        const stepsLeft = engine.stepsPerGen - engine.stepCount;
+        const nSteps = Math.min(BURST_STEPS_PER_FRAME, Math.max(0, stepsLeft));
+        if (nSteps > 0) {
+          engine.stepSimulation(nSteps);
+          updateStepRate(nSteps);
+        }
+        if (engine.stepCount >= engine.stepsPerGen) {
+          evolvingInFlight = true;
+          engine.evaluateAndEvolve().then((stats) => {
+            evolvingInFlight = false;
+            if (stats) applyGenerationStats(stats);
+          }).catch((e) => {
+            evolvingInFlight = false;
+            console.error(e);
+          });
+        }
+      }
+    }
+
+    // Periodic low-frequency UI telemetry (never per physics step!)
+    if (viewMode !== 'headless' && mode !== 'trial') {
+      if (nowMs - lastJointPollMs >= 90) {
+        lastJointPollMs = nowMs;
+        engine.readChampionJointTelemetry(currentChampionSlot).then((ratios) => {
+          ui.updateJointBars(gpuRes.blueprint.joints, ratios);
+        });
+      }
+      if (mode === 'burst' && !evolvingInFlight && nowMs - lastSummaryPollMs >= 50) {
+        lastSummaryPollMs = nowMs;
+        engine.readFitnessSummary().then((sum) => {
+          if (!sum) return;
+          // Track slot-0 champion or monotonic forward leader so the camera glides smoothly forward without jumping back
+          const tracked = viewMode === 'champion'
+            ? (sum.perCreatureMaxX?.[currentChampionSlot] ?? sum.leaderX)
+            : sum.leaderX;
+          if (tracked > genCameraMaxX) genCameraMaxX = tracked;
+          visualizer.setCameraTargetX(genCameraMaxX);
+        });
+      }
+    }
+
+    if (frameCounter % 10 === 0) {
+      ui.updateTelemetry({
+        fps: fpsSmooth,
+        frameMs: frameMsSmooth,
+        stepsPerSec: mode === 'idle' ? 0 : stepsPerSecSmooth,
+        simSpeed: mode === 'idle' ? 0 : stepsPerSecSmooth * SIM_CONSTANTS.FIXED_DT,
+        wallTimeSec: engine.elapsedWallSec,
+        chart: false,
+      });
+    }
+
+    visualizer.render(dtSec);
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  // ---- Programmatic Benchmark & Verification API ----
+  window.__KINEMATICA__ = {
+    ok: true,
+    engine,
+    visualizer,
+    ui,
+    getMetrics() {
+      return {
+        adapterName: engine.adapterName,
+        fps: fpsSmooth,
+        stepsPerSec: stepsPerSecSmooth,
+        simSpeed: stepsPerSecSmooth * SIM_CONSTANTS.FIXED_DT,
+        viewMode,
+        mode,
+        summary: engine.getStateSummary(),
+      };
+    },
+    async runVisualFpsBenchmark({ view = 'swarm', durationSec = 3.0, stepsPerFrame = 1 } = {}) {
+      setActiveViewMode(view);
+      engine.resetSimulation({ spawnTiltJitter: 0, frictionScale: 1.0, popSize: engine.popSize });
+      const t0 = performance.now();
+      let frames = 0;
+      let totalSteps = 0;
+      while ((performance.now() - t0) / 1000 < durationSec) {
+        engine.stepSimulation(stepsPerFrame);
+        totalSteps += stepsPerFrame;
+        visualizer.render(1 / 60);
+        frames++;
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+      await gpuRes.device.queue.onSubmittedWorkDone();
+      const elapsedSec = (performance.now() - t0) / 1000;
+      const sum = await engine.readFitnessSummary();
+      return {
+        view,
+        popSize: engine.popSize,
+        frames,
+        elapsedSec,
+        avgFps: frames / elapsedSec,
+        stepsPerSec: totalSteps / elapsedSec,
+        aliveCount: sum ? sum.aliveCount : 0,
+        nanCount: sum ? sum.nanCount : 0,
+      };
+    },
+    async runHeadlessBenchmark({ seed = 1337, maxWallSec = 28.0 } = {}) {
+      setActiveViewMode('headless');
+      engine.resetEvolution(seed);
+      const t0 = performance.now();
+      let totalNaNs = 0;
+      let totalSteps = 0;
+      let lastStats = null;
+      let timeTo20m = null;
+      let genAt20m = null;
+      while ((performance.now() - t0) / 1000 < maxWallSec) {
+        engine.stepSimulation(engine.stepsPerGen);
+        totalSteps += engine.stepsPerGen;
+        const stats = await engine.evaluateAndEvolve();
+        lastStats = stats;
+        totalNaNs += stats.nanCount;
+        applyGenerationStats(stats);
+        if (timeTo20m === null && stats.bestMaxX >= GOAL_X) {
+          timeTo20m = (performance.now() - t0) / 1000;
+          genAt20m = stats.generation;
+          break;
+        }
+      }
+      const wallSec = (performance.now() - t0) / 1000;
+      return {
+        seed,
+        passed20m: timeTo20m !== null && timeTo20m < 30.0,
+        timeTo20mSec: timeTo20m,
+        genAt20m,
+        finalGen: lastStats ? lastStats.generation : 0,
+        bestMaxX: lastStats ? lastStats.allTimeBestMaxX : 0,
+        medianMaxX: lastStats ? lastStats.medianMaxX : 0,
+        totalNaNs,
+        stepsPerSec: totalSteps / wallSec,
+        simSecondsPerWallSec: (totalSteps / wallSec) * SIM_CONSTANTS.FIXED_DT,
+        wallSec,
+      };
+    },
+    runOfficialTrialNow: runOfficialTrial,
+  };
+})();
+  </script>
+</body>
+</html>
